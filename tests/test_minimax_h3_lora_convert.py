@@ -777,3 +777,22 @@ def test_folded_reference_validation(converter, tmp_path):
             str(ok_adapter), str(tmp_path / "f2.safetensors"), reference_model_path=str(quant_folded_path)
         )
 
+    # Mixed-precision reference: unrelated attention layer quantized + _quantization_metadata,
+    # while adaln_t_table and adaln_proj.linear remain unquantized -> succeeds cleanly
+    mixed_quant_path = tmp_path / "mixed_quant_folded_ref.safetensors"
+    save_file(
+        {
+            "diffusion_model.adaln_t_table": torch.randn((32, 4), dtype=torch.float16),
+            "diffusion_model.blocks.0.adaln_proj.linear.weight": torch.randn((12, 4), dtype=torch.float16),
+            "diffusion_model.blocks.0.attn.qkv_proj.weight": torch.ones((16, 16), dtype=torch.int8),
+            "diffusion_model.blocks.0.attn.qkv_proj.comfy_quant": torch.tensor([1], dtype=torch.uint8),
+        },
+        str(mixed_quant_path),
+        metadata={"_quantization_metadata": '{"format_version":"1.0","layers":{"blocks.0.attn.qkv_proj":{"format":"int8_blockwise"}}}'},
+    )
+    out_mixed = tmp_path / "out_mixed.safetensors"
+    mixed_report = converter.convert_minimax_h3_diffusers_lora(
+        str(ok_adapter), str(out_mixed), reference_model_path=str(mixed_quant_path)
+    )
+    assert "Aligned folded AdaLN modules: 1" in mixed_report
+

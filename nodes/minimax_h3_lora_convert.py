@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import os
 import re
 
@@ -13,7 +14,7 @@ from unifiedefficientloader import MemoryEfficientSafeOpen
 from .artifact_paths import canonical_model_artifact_path
 from .device_utils import cleanup_after_operation
 from .minimax_h3_fold import _detect_time_embedder_keys, _fold_curve_basis
-from .quantization_guard import inspect_low_bit_input
+from .quantization_guard import _is_low_bit, inspect_low_bit_input
 from .uel_io import atomic_uel_writer
 
 _FACTOR_RE = re.compile(
@@ -423,11 +424,34 @@ def _prepare_adaln_unfolding(
 
     ref_handler = MemoryEfficientSafeOpen(reference_model_path, low_memory=True)
     try:
-        inspect_low_bit_input(
-            ref_handler, f"Reference Base Model ({reference_model_path})", "MiniMax H3 LoRA Convert"
-        )
         ref_keys = list(ref_handler.keys())
         ref_key_set = set(ref_keys)
+        ref_meta = ref_handler.metadata() or {}
+        quant_layers: set[str] = set()
+        raw_quant_meta = ref_meta.get("_quantization_metadata")
+        if raw_quant_meta:
+            try:
+                parsed_quant = json.loads(raw_quant_meta)
+                if isinstance(parsed_quant, dict) and isinstance(parsed_quant.get("layers"), dict):
+                    quant_layers = {str(k) for k in parsed_quant["layers"].keys()}
+            except (TypeError, ValueError):
+                pass
+
+        def _ensure_unquantized_ref_tensor(key: str, role: str) -> None:
+            stem = key[: -len(".weight")] if key.endswith(".weight") else key
+            ref_dtype = ref_handler.get_dtype(key)
+            if (
+                f"{stem}.comfy_quant" in ref_key_set
+                or f"{stem}.weight_scale" in ref_key_set
+                or f"{stem}.scaled_fp8" in ref_key_set
+                or stem in quant_layers
+                or key in quant_layers
+                or _is_low_bit(ref_handler, key)
+                or not ref_dtype.is_floating_point
+            ):
+                raise ValueError(
+                    f"Reference base model {role} '{key}' is quantized ({ref_dtype}); select a reference model with unquantized time_embedder/AdaLN weights."
+                )
 
         ref_mode = "unfolded"
         table_key: str | None = None
@@ -444,9 +468,12 @@ def _prepare_adaln_unfolding(
                 ) from exc
 
         if ref_mode == "unfolded":
+            for tkey in time_keys.values():
+                _ensure_unquantized_ref_tensor(tkey, "time_embedder tensor")
             target_width = ref_handler.get_shape(time_keys["w2"])[0]
         else:
             assert table_key is not None
+            _ensure_unquantized_ref_tensor(table_key, "adaln_t_table")
             table_shape = ref_handler.get_shape(table_key)
             if len(table_shape) != 2:
                 raise ValueError(
@@ -464,12 +491,7 @@ def _prepare_adaln_unfolding(
                 raise ValueError(
                     f"Reference base model is missing AdaLN weight '{ref_weight_key}'"
                 )
-            ref_stem = ref_weight_key[: -len(".weight")]
-            ref_dtype = ref_handler.get_dtype(ref_weight_key)
-            if f"{ref_stem}.comfy_quant" in ref_key_set or not ref_dtype.is_floating_point:
-                raise ValueError(
-                    f"Reference base model AdaLN weight '{ref_weight_key}' is quantized ({ref_dtype}); select an unquantized unpruned reference model such as BF16."
-                )
+            _ensure_unquantized_ref_tensor(ref_weight_key, "AdaLN weight")
             return ref_weight_key
 
         for idx in adaln_indices:
