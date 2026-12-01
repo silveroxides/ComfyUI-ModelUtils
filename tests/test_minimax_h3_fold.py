@@ -244,3 +244,80 @@ def test_unfold_h3_node_schema_and_execution(folder_module, monkeypatch, tmp_pat
     assert result.args[0] == "sub/unfolded_h3.safetensors"
     assert "MiniMax H3 AdaLN Unfold complete" in result.args[1]
     assert (diff_dir / "sub" / "unfolded_h3.safetensors").is_file()
+
+
+def _make_full_rank_h3_checkpoint(prefix: str = "") -> dict[str, torch.Tensor]:
+    torch.manual_seed(17)
+    return {
+        f"{prefix}time_embedder.proj_in.weight": torch.randn((16, 16), dtype=torch.float32) * 0.25,
+        f"{prefix}time_embedder.proj_in.bias": torch.randn(16, dtype=torch.float32) * 0.1,
+        f"{prefix}time_embedder.proj_out.weight": torch.randn((2688, 16), dtype=torch.float32) * 0.05,
+        f"{prefix}time_embedder.proj_out.bias": torch.randn(2688, dtype=torch.float32) * 0.2,
+        f"{prefix}blocks.0.adaln_proj.linear.weight": torch.randn((64, 2688), dtype=torch.float32) * 0.05,
+        f"{prefix}blocks.0.adaln_proj.linear.bias": torch.randn(64, dtype=torch.float32) * 0.5,
+        f"{prefix}final_layer.adaln_proj.linear.weight": torch.randn((32, 2688), dtype=torch.float32) * 0.05,
+        f"{prefix}final_layer.adaln_proj.linear.bias": torch.randn(32, dtype=torch.float32) * 0.5,
+    }
+
+
+def test_fold_centered_pca_matches_full_curve_and_unfolds_cleanly(folder_module, tmp_path):
+    source = tmp_path / "full.safetensors"
+    folded_centered = tmp_path / "folded_centered.safetensors"
+    folded_uncentered = tmp_path / "folded_uncentered.safetensors"
+    unfolded_centered = tmp_path / "unfolded_centered.safetensors"
+
+    base = _make_full_rank_h3_checkpoint()
+    save_file(base, str(source))
+
+    # Centered PCA (default)
+    report_c = folder_module.fold_minimax_h3_diffusion_model(
+        str(source), str(folded_centered), process_device="cpu"
+    )
+    assert "Mode: centered_pca" in report_c
+    c_sd = load_file(str(folded_centered))
+    assert c_sd["adaln_t_table"].mean(dim=0).abs().max().item() < 1e-5
+
+    curve = folder_module.time_embedding_curve(
+        base["time_embedder.proj_in.weight"],
+        base["time_embedder.proj_in.bias"],
+        base["time_embedder.proj_out.weight"],
+        base["time_embedder.proj_out.bias"],
+        1025,
+        torch.device("cpu"),
+    )
+    y_true = curve @ base["blocks.0.adaln_proj.linear.weight"].T + base["blocks.0.adaln_proj.linear.bias"]
+    y_fold = c_sd["adaln_t_table"] @ c_sd["blocks.0.adaln_proj.linear.weight"].float().T + c_sd["blocks.0.adaln_proj.linear.bias"].float()
+    assert (y_fold - y_true).norm() / y_true.norm() < 2e-3
+
+    # Centered fold MUST differ in bias from base bias (includes W @ mean)
+    assert not torch.allclose(
+        c_sd["blocks.0.adaln_proj.linear.bias"].float(),
+        base["blocks.0.adaln_proj.linear.bias"],
+        atol=1e-2,
+    )
+
+    # Uncentered legacy mode preserves original bias directly
+    report_u = folder_module.fold_minimax_h3_diffusion_model(
+        str(source), str(folded_uncentered), process_device="cpu", centered=False
+    )
+    assert "Mode: uncentered_svd" in report_u
+    u_sd = load_file(str(folded_uncentered))
+    assert u_sd["adaln_t_table"].mean(dim=0).norm().item() > 1e-2
+    assert torch.allclose(
+        u_sd["blocks.0.adaln_proj.linear.bias"].float(),
+        base["blocks.0.adaln_proj.linear.bias"],
+        atol=2e-3,
+    )
+
+    # Unfolding centered checkpoint restores original biases as well as weights
+    folder_module.unfold_minimax_h3_diffusion_model(
+        str(folded_centered), str(source), str(unfolded_centered), process_device="cpu"
+    )
+    unf_sd = load_file(str(unfolded_centered))
+    assert torch.allclose(
+        unf_sd["blocks.0.adaln_proj.linear.bias"].float(),
+        base["blocks.0.adaln_proj.linear.bias"].float(),
+        atol=5e-3,
+    )
+    y_unf = curve @ unf_sd["blocks.0.adaln_proj.linear.weight"].T + unf_sd["blocks.0.adaln_proj.linear.bias"]
+    assert (y_unf - y_true).norm() / y_true.norm() < 2e-3
