@@ -611,3 +611,169 @@ def test_unfold_adaln_validation_and_already_unfolded_passthrough(converter, tmp
             str(folded_adapter), str(tmp_path / "u3.safetensors"), reference_model_path=str(missing_block_path)
         )
 
+
+def test_align_folded_adapter_to_uncentered_and_centered_folded_references(converter, tmp_path):
+    import comfy.lora
+
+    fold_mod = _load_module("nodes.minimax_h3_fold")
+    ref_raw = _make_reference_unpruned_base(t_in=8, t_hidden=16, t_dim=32)
+    curve_x = fold_mod.time_embedding_curve(
+        ref_raw["diffusion_model.time_embedder.proj_in.weight"],
+        ref_raw["diffusion_model.time_embedder.proj_in.bias"],
+        ref_raw["diffusion_model.time_embedder.proj_out.weight"],
+        ref_raw["diffusion_model.time_embedder.proj_out.bias"],
+        1025,
+        torch.device("cpu"),
+    )
+    curve_mean = curve_x.mean(dim=0)
+
+    # Source centered-PCA Diffusers adapter (rank 4)
+    u_src, s_src, vh_src = torch.linalg.svd(curve_x - curve_mean, full_matrices=False)
+    basis_src = vh_src[:4]
+    table_src = u_src[:, :4] * s_src[:4]
+
+    gen = torch.Generator().manual_seed(123)
+    base_bw = ref_raw["diffusion_model.blocks.0.adaln_proj.linear.weight"].float()
+    base_bb = ref_raw["diffusion_model.blocks.0.adaln_proj.linear.bias"].float()
+    base_fw = ref_raw["diffusion_model.final_layer.adaln_proj.linear.weight"].float()
+    base_fb = ref_raw["diffusion_model.final_layer.adaln_proj.linear.bias"].float()
+
+    w_block_src = (base_bw @ basis_src.T + 0.05 * torch.randn((12, 4), generator=gen)).half()
+    w_final_src = (base_fw @ basis_src.T + 0.05 * torch.randn((6, 4), generator=gen)).half()
+    b_final_src = (base_fb + base_fw @ curve_mean + 0.1 * torch.randn((6,), generator=gen)).half()
+
+    adapter_path = tmp_path / "centered_adapter.safetensors"
+    save_file(
+        {
+            "transformer_blocks.0.adaln_proj.linear.weight": w_block_src,
+            "norm_out.linear.weight": w_final_src,
+            "norm_out.linear.bias": b_final_src,
+        },
+        str(adapter_path),
+    )
+
+    # (a) Uncentered SVD folded reference (nonzero mean in adaln_t_table, unshifted bias)
+    u_unc, s_unc, vh_unc = torch.linalg.svd(curve_x, full_matrices=False)
+    basis_unc = vh_unc[:4]
+    table_unc = u_unc[:, :4] * s_unc[:4]
+    unc_ref_path = tmp_path / "unc_folded_ref.safetensors"
+    save_file(
+        {
+            "diffusion_model.adaln_t_table": table_unc.half().contiguous(),
+            "diffusion_model.blocks.0.adaln_proj.linear.weight": (base_bw @ basis_unc.T).half(),
+            "diffusion_model.blocks.0.adaln_proj.linear.bias": base_bb.half(),
+            "diffusion_model.final_layer.adaln_proj.linear.weight": (base_fw @ basis_unc.T).half(),
+            "diffusion_model.final_layer.adaln_proj.linear.bias": base_fb.half(),
+        },
+        str(unc_ref_path),
+    )
+    out_unc = tmp_path / "out_unc.safetensors"
+    report_unc = converter.convert_minimax_h3_diffusers_lora(
+        str(adapter_path), str(out_unc), reference_model_path=str(unc_ref_path)
+    )
+    assert "Aligned folded AdaLN modules: 2" in report_unc
+    assert "Unfolded AdaLN LoRA modules: 0" in report_unc
+    assert "Full replacement tensors (.set_weight): 3" in report_unc
+
+    conv_unc = load_file(str(out_unc))
+    assert "diffusion_model.blocks.0.adaln_proj.linear.lora_A.weight" not in conv_unc
+    assert "diffusion_model.blocks.0.adaln_proj.linear.set_weight" in conv_unc
+    assert "diffusion_model.blocks.0.adaln_proj.linear.diff_b" in conv_unc
+    assert "diffusion_model.final_layer.adaln_proj.linear.set_weight" in conv_unc
+    assert "diffusion_model.final_layer.adaln_proj.linear.bias.set_weight" in conv_unc
+
+    y_block_got = (
+        table_unc @ conv_unc["diffusion_model.blocks.0.adaln_proj.linear.set_weight"].float().T
+        + base_bb
+        + conv_unc["diffusion_model.blocks.0.adaln_proj.linear.diff_b"].float()
+    )
+    y_block_want = table_src @ w_block_src.float().T + (base_bb + base_bw @ curve_mean)
+    assert torch.allclose(y_block_got, y_block_want, atol=2e-2, rtol=2e-2)
+
+    y_final_got = (
+        table_unc @ conv_unc["diffusion_model.final_layer.adaln_proj.linear.set_weight"].float().T
+        + conv_unc["diffusion_model.final_layer.adaln_proj.linear.bias.set_weight"].float()
+    )
+    y_final_want = table_src @ w_final_src.float().T + b_final_src.float()
+    assert torch.allclose(y_final_got, y_final_want, atol=2e-2, rtol=2e-2)
+
+    key_map = {
+        "diffusion_model.blocks.0.adaln_proj.linear": "diffusion_model.blocks.0.adaln_proj.linear.weight",
+        "diffusion_model.final_layer.adaln_proj.linear": "diffusion_model.final_layer.adaln_proj.linear.weight",
+        "diffusion_model.final_layer.adaln_proj.linear.bias": "diffusion_model.final_layer.adaln_proj.linear.bias",
+    }
+    patches = comfy.lora.load_lora(conv_unc, key_map, log_missing=False)
+    assert set(patches.keys()) == {
+        "diffusion_model.blocks.0.adaln_proj.linear.weight",
+        "diffusion_model.blocks.0.adaln_proj.linear.bias",
+        "diffusion_model.final_layer.adaln_proj.linear.weight",
+        "diffusion_model.final_layer.adaln_proj.linear.bias",
+    }
+
+    # (b) Centered-PCA folded reference with flipped column signs
+    sign_flips = torch.tensor([-1.0, 1.0, -1.0, 1.0])
+    basis_flipped = basis_src * sign_flips[:, None]
+    table_flipped = table_src * sign_flips[None, :]
+    centered_ref_path = tmp_path / "centered_flipped_ref.safetensors"
+    save_file(
+        {
+            "diffusion_model.adaln_t_table": table_flipped.half().contiguous(),
+            "diffusion_model.blocks.0.adaln_proj.linear.weight": (base_bw @ basis_flipped.T).half(),
+            "diffusion_model.blocks.0.adaln_proj.linear.bias": (base_bb + base_bw @ curve_mean).half(),
+            "diffusion_model.final_layer.adaln_proj.linear.weight": (base_fw @ basis_flipped.T).half(),
+            "diffusion_model.final_layer.adaln_proj.linear.bias": (base_fb + base_fw @ curve_mean).half(),
+        },
+        str(centered_ref_path),
+    )
+    out_centered = tmp_path / "out_centered.safetensors"
+    converter.convert_minimax_h3_diffusers_lora(
+        str(adapter_path), str(out_centered), reference_model_path=str(centered_ref_path)
+    )
+    conv_centered = load_file(str(out_centered))
+    assert "diffusion_model.blocks.0.adaln_proj.linear.diff_b" not in conv_centered
+    y_cent_got = (
+        table_flipped @ conv_centered["diffusion_model.blocks.0.adaln_proj.linear.set_weight"].float().T
+        + (base_bb + base_bw @ curve_mean)
+    )
+    assert torch.allclose(y_cent_got, y_block_want, atol=2e-2, rtol=2e-2)
+
+
+def test_folded_reference_validation(converter, tmp_path):
+    folded_ref_path = tmp_path / "folded_ref.safetensors"
+    save_file(
+        {
+            "diffusion_model.adaln_t_table": torch.randn((32, 4), dtype=torch.float16),
+            "diffusion_model.blocks.0.adaln_proj.linear.weight": torch.randn((12, 4), dtype=torch.float16),
+        },
+        str(folded_ref_path),
+    )
+
+    bad_rank_adapter = tmp_path / "bad_rank.safetensors"
+    save_file(
+        {"transformer_blocks.0.adaln_proj.linear.weight": torch.ones((12, 8), dtype=torch.float16)},
+        str(bad_rank_adapter),
+    )
+    with pytest.raises(ValueError, match="does not match folded reference rank"):
+        converter.convert_minimax_h3_diffusers_lora(
+            str(bad_rank_adapter), str(tmp_path / "f1.safetensors"), reference_model_path=str(folded_ref_path)
+        )
+
+    quant_folded_path = tmp_path / "quant_folded_ref.safetensors"
+    save_file(
+        {
+            "diffusion_model.adaln_t_table": torch.randn((32, 4), dtype=torch.float16),
+            "diffusion_model.blocks.0.adaln_proj.linear.weight": torch.ones((12, 4), dtype=torch.int8),
+            "diffusion_model.blocks.0.adaln_proj.linear.comfy_quant": torch.tensor([1], dtype=torch.uint8),
+        },
+        str(quant_folded_path),
+    )
+    ok_adapter = tmp_path / "ok_rank4.safetensors"
+    save_file(
+        {"transformer_blocks.0.adaln_proj.linear.weight": torch.ones((12, 4), dtype=torch.float16)},
+        str(ok_adapter),
+    )
+    with pytest.raises(ValueError, match="quantized"):
+        converter.convert_minimax_h3_diffusers_lora(
+            str(ok_adapter), str(tmp_path / "f2.safetensors"), reference_model_path=str(quant_folded_path)
+        )
+

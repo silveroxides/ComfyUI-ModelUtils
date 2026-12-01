@@ -12,7 +12,7 @@ from unifiedefficientloader import MemoryEfficientSafeOpen
 
 from .artifact_paths import canonical_model_artifact_path
 from .device_utils import cleanup_after_operation
-from .minimax_h3_fold import _detect_time_embedder_keys, time_embedding_curve
+from .minimax_h3_fold import _detect_time_embedder_keys, _fold_curve_basis
 from .quantization_guard import inspect_low_bit_input
 from .uel_io import atomic_uel_writer
 
@@ -354,6 +354,14 @@ def _is_adaln_bias_set_weight_unit(unit: _ConversionUnit) -> bool:
     return unit.set_weight and unit.target.endswith(".adaln_proj.linear.bias.set_weight")
 
 
+def _detect_adaln_table_key(all_keys: list[str]) -> tuple[str, str]:
+    for prefix in ("", "diffusion_model.", "model.diffusion_model."):
+        table_key = f"{prefix}adaln_t_table"
+        if table_key in all_keys:
+            return prefix, table_key
+    raise KeyError("Reference base model is missing adaln_t_table.")
+
+
 def _fold_centered_curve_basis(
     w1: torch.Tensor,
     b1: torch.Tensor,
@@ -364,18 +372,34 @@ def _fold_centered_curve_basis(
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute centered affine subspace (mean[dim], basis[rank, dim]) of silu(time_embedder(t))."""
-    try:
-        curve = time_embedding_curve(w1, b1, w2, b2, grid_size, device)
-        mean = curve.mean(dim=0)
-        _, _, vh = torch.linalg.svd(curve - mean, full_matrices=False)
-    except (torch.cuda.OutOfMemoryError, RuntimeError):
-        cleanup_after_operation()
-        curve = time_embedding_curve(w1, b1, w2, b2, grid_size, torch.device("cpu"))
-        mean = curve.mean(dim=0)
-        _, _, vh = torch.linalg.svd(curve - mean, full_matrices=False)
+    _, basis, mean, _ = _fold_curve_basis(
+        w1, b1, w2, b2, grid_size, rank, device, centered=True
+    )
+    assert mean is not None
+    return mean, basis.T.contiguous()
 
-    target_rank = min(rank, vh.shape[0])
-    return mean.float().cpu().contiguous(), vh[:target_rank].float().cpu().contiguous()
+
+def _compute_folded_table_transform(
+    table: torch.Tensor,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute mean_fold[rank] and centered SVD basis vh[rank, rank] from adaln_t_table."""
+    if table.ndim != 2:
+        raise ValueError(f"Reference adaln_t_table has shape {tuple(table.shape)}, expected 2D")
+
+    def _compute(calc_device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        table_dev = table.to(calc_device, torch.float32)
+        mean_fold = table_dev.mean(dim=0)
+        _, _, vh = torch.linalg.svd(table_dev - mean_fold, full_matrices=False)
+        return mean_fold.cpu().contiguous(), vh.cpu().contiguous()
+
+    try:
+        return _compute(device)
+    except (torch.cuda.OutOfMemoryError, RuntimeError):
+        if device.type == "cpu":
+            raise
+        cleanup_after_operation()
+        return _compute(torch.device("cpu"))
 
 
 def _prepare_adaln_unfolding(
@@ -383,14 +407,19 @@ def _prepare_adaln_unfolding(
     units: list[_ConversionUnit],
     reference_model_path: str | None,
     device: torch.device,
-) -> tuple[list[_ConversionUnit], MemoryEfficientSafeOpen | None, torch.Tensor | None, torch.Tensor | None]:
-    """Plan AdaLN rank-to-LoRA unfolding when an unpruned reference base model is given."""
+) -> tuple[list[_ConversionUnit], MemoryEfficientSafeOpen | None, torch.Tensor | None, torch.Tensor | None, str]:
+    """Plan AdaLN adaptation for either an unpruned (time_embedder) or folded (adaln_t_table) base."""
     if not reference_model_path:
-        return units, None, None, None
+        return units, None, None, None, "none"
 
     adaln_indices = [idx for idx, unit in enumerate(units) if _is_adaln_set_weight_unit(unit)]
-    if not adaln_indices:
-        return units, None, None, None
+    bias_idx_by_target = {
+        unit.target[: -len(".bias.set_weight")]: idx
+        for idx, unit in enumerate(units)
+        if _is_adaln_bias_set_weight_unit(unit)
+    }
+    if not adaln_indices and not bias_idx_by_target:
+        return units, None, None, None, "none"
 
     ref_handler = MemoryEfficientSafeOpen(reference_model_path, low_memory=True)
     try:
@@ -399,19 +428,32 @@ def _prepare_adaln_unfolding(
         )
         ref_keys = list(ref_handler.keys())
         ref_key_set = set(ref_keys)
+
+        ref_mode = "unfolded"
+        table_key: str | None = None
+        time_keys: dict[str, str] = {}
         try:
             ref_prefix, time_keys = _detect_time_embedder_keys(ref_keys)
-        except KeyError as exc:
-            raise ValueError(
-                "Reference base model is missing time_embedder tensors; select an unpruned/unfolded MiniMax H3 base model."
-            ) from exc
+        except KeyError:
+            try:
+                ref_prefix, table_key = _detect_adaln_table_key(ref_keys)
+                ref_mode = "folded"
+            except KeyError as exc:
+                raise ValueError(
+                    "Reference base model is missing both time_embedder and adaln_t_table tensors; select an unpruned or folded MiniMax H3 base model."
+                ) from exc
 
-        time_embed_dim = ref_handler.get_shape(time_keys["w2"])[0]
-        bias_idx_by_target = {
-            unit.target[:-len(".bias.set_weight")]: idx
-            for idx, unit in enumerate(units)
-            if _is_adaln_bias_set_weight_unit(unit)
-        }
+        if ref_mode == "unfolded":
+            target_width = ref_handler.get_shape(time_keys["w2"])[0]
+        else:
+            assert table_key is not None
+            table_shape = ref_handler.get_shape(table_key)
+            if len(table_shape) != 2:
+                raise ValueError(
+                    f"Reference adaln_t_table has shape {tuple(table_shape)}, expected 2D"
+                )
+            target_width = table_shape[1]
+
         consumed_bias_indices: set[int] = set()
         folded_ranks: set[int] = set()
         updated_units = list(units)
@@ -422,7 +464,7 @@ def _prepare_adaln_unfolding(
                 raise ValueError(
                     f"Reference base model is missing AdaLN weight '{ref_weight_key}'"
                 )
-            ref_stem = ref_weight_key[:-len(".weight")]
+            ref_stem = ref_weight_key[: -len(".weight")]
             ref_dtype = ref_handler.get_dtype(ref_weight_key)
             if f"{ref_stem}.comfy_quant" in ref_key_set or not ref_dtype.is_floating_point:
                 raise ValueError(
@@ -437,15 +479,20 @@ def _prepare_adaln_unfolding(
                 raise ValueError(
                     f"AdaLN weight '{unit.sources[0]}' has shape {src_shape}, expected a 2D matrix"
                 )
-            if src_shape[1] == time_embed_dim:
-                continue
-            if src_shape[1] > time_embed_dim:
+            if ref_mode == "unfolded":
+                if src_shape[1] == target_width:
+                    continue
+                if src_shape[1] > target_width:
+                    raise ValueError(
+                        f"AdaLN weight '{unit.sources[0]}' width {src_shape[1]} exceeds reference time_embedder width {target_width}"
+                    )
+            elif src_shape[1] != target_width:
                 raise ValueError(
-                    f"AdaLN weight '{unit.sources[0]}' width {src_shape[1]} exceeds reference time_embedder width {time_embed_dim}"
+                    f"AdaLN weight '{unit.sources[0]}' width {src_shape[1]} does not match folded reference rank {target_width}"
                 )
 
             folded_ranks.add(src_shape[1])
-            weight_target = unit.target[:-len(".set_weight")]
+            weight_target = unit.target[: -len(".set_weight")]
             ref_weight_key = _validate_ref_weight(weight_target)
 
             bias_source = None
@@ -461,22 +508,26 @@ def _prepare_adaln_unfolding(
                 sources=sources,
                 qkv=False,
                 is_swiglu=False,
-                set_weight=False,
+                set_weight=ref_mode == "folded",
                 ref_weight_key=ref_weight_key,
                 bias_source=bias_source,
             )
 
-        if not folded_ranks:
+        if not folded_ranks and not bias_idx_by_target:
             ref_handler.__exit__(None, None, None)
-            return updated_units, None, None, None
+            return updated_units, None, None, None, "none"
 
-        if len(folded_ranks) != 1:
+        if ref_mode == "unfolded" and not folded_ranks:
+            ref_handler.__exit__(None, None, None)
+            return updated_units, None, None, None, "none"
+
+        if len(folded_ranks) > 1:
             raise ValueError(
                 f"Inconsistent folded AdaLN ranks in adapter: {sorted(folded_ranks)}"
             )
-        curve_rank = next(iter(folded_ranks))
+        curve_rank = next(iter(folded_ranks)) if folded_ranks else target_width
 
-        # Any remaining standalone AdaLN bias units in a folded adapter also need -base_w @ mean
+        # Standalone AdaLN bias units in an adapter
         for weight_target, bias_idx in bias_idx_by_target.items():
             if bias_idx in consumed_bias_indices:
                 continue
@@ -487,7 +538,7 @@ def _prepare_adaln_unfolding(
                 sources=bias_unit.sources,
                 qkv=False,
                 is_swiglu=False,
-                set_weight=False,
+                set_weight=ref_mode == "folded",
                 ref_weight_key=ref_weight_key,
                 bias_source=bias_unit.sources[0],
             )
@@ -496,55 +547,68 @@ def _prepare_adaln_unfolding(
             unit for i, unit in enumerate(updated_units) if i not in consumed_bias_indices
         ]
 
-        tstream = ref_handler.async_stream(
-            list(time_keys.values()),
-            batch_size=1,
-            prefetch_batches=1,
-            pin_memory=False,
-        )
-        time_tensors = {}
-        try:
-            for batch in tstream:
-                for k, t in batch:
-                    time_tensors[k] = t
-            mean_cpu, basis_cpu = _fold_centered_curve_basis(
-                time_tensors[time_keys["w1"]],
-                time_tensors[time_keys["b1"]],
-                time_tensors[time_keys["w2"]],
-                time_tensors[time_keys["b2"]],
-                1025,
-                curve_rank,
-                device,
+        if ref_mode == "unfolded":
+            tstream = ref_handler.async_stream(
+                list(time_keys.values()),
+                batch_size=1,
+                prefetch_batches=1,
+                pin_memory=False,
             )
-        finally:
-            time_tensors.clear()
-            for k in time_keys.values():
-                ref_handler.mark_processed(k)
-            tstream.close()
-            cleanup_after_operation()
+            time_tensors = {}
+            try:
+                for batch in tstream:
+                    for k, t in batch:
+                        time_tensors[k] = t
+                mean_cpu, basis_cpu = _fold_centered_curve_basis(
+                    time_tensors[time_keys["w1"]],
+                    time_tensors[time_keys["b1"]],
+                    time_tensors[time_keys["w2"]],
+                    time_tensors[time_keys["b2"]],
+                    1025,
+                    curve_rank,
+                    device,
+                )
+            finally:
+                time_tensors.clear()
+                for k in time_keys.values():
+                    ref_handler.mark_processed(k)
+                tstream.close()
+                cleanup_after_operation()
+        else:
+            assert table_key is not None
+            tstream = ref_handler.async_stream(
+                [table_key],
+                batch_size=1,
+                prefetch_batches=1,
+                pin_memory=False,
+            )
+            table_tensor = None
+            try:
+                table_tensor = next(tstream)[0][1]
+                mean_cpu, basis_cpu = _compute_folded_table_transform(table_tensor, device)
+            finally:
+                del table_tensor
+                ref_handler.mark_processed(table_key)
+                tstream.close()
+                cleanup_after_operation()
 
-        return updated_units, ref_handler, mean_cpu, basis_cpu
+        return updated_units, ref_handler, mean_cpu, basis_cpu, ref_mode
     except Exception:
         ref_handler.__exit__(None, None, None)
         raise
 
 
-def _unfold_adaln_unit(
+def _validate_adaln_shapes(
     w_folded: torch.Tensor | None,
-    b_folded: torch.Tensor | None,
     base_w: torch.Tensor,
     mean_cpu: torch.Tensor,
     basis_cpu: torch.Tensor,
-    aligned_basis_cpu: torch.Tensor | None,
     label: str,
-    device: torch.device,
-) -> tuple[list[tuple[str, torch.Tensor]], torch.Tensor]:
-    """Lift folded AdaLN weight/bias to LoRA factors + bias correction for an unfolded model."""
+) -> None:
     if base_w.ndim != 2 or base_w.shape[1] != mean_cpu.shape[0]:
         raise ValueError(
             f"Reference AdaLN weight for '{label}' has shape {list(base_w.shape)}, expected [*, {mean_cpu.shape[0]}]"
         )
-
     if w_folded is not None:
         if w_folded.ndim != 2:
             raise ValueError(f"AdaLN weight for '{label}' must be a 2D matrix")
@@ -557,37 +621,85 @@ def _unfold_adaln_unit(
                 f"AdaLN rank mismatch for '{label}': adapter={list(w_folded.shape)}, basis={list(basis_cpu.shape)}"
             )
 
+
+def _resolve_aligned_basis(
+    wf_dev: torch.Tensor,
+    bw_dev: torch.Tensor,
+    basis_cpu: torch.Tensor,
+    aligned_basis_cpu: torch.Tensor | None,
+    calc_device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Align SVD basis row signs once against the first weighted AdaLN block."""
+    if aligned_basis_cpu is None:
+        raw_basis_dev = basis_cpu.to(calc_device, torch.float32)
+        proj = bw_dev @ raw_basis_dev.T
+        signs = torch.where((wf_dev * proj).sum(dim=0) >= 0, 1.0, -1.0)
+        basis_dev = raw_basis_dev * signs[:, None]
+        cur_basis = basis_dev.cpu().contiguous()
+        del raw_basis_dev, proj, signs
+        return basis_dev, cur_basis
+    return aligned_basis_cpu.to(calc_device, torch.float32), aligned_basis_cpu
+
+
+def _transform_adaln_unit(
+    w_folded: torch.Tensor | None,
+    b_folded: torch.Tensor | None,
+    base_w: torch.Tensor,
+    mean_cpu: torch.Tensor,
+    basis_cpu: torch.Tensor,
+    aligned_basis_cpu: torch.Tensor | None,
+    label: str,
+    ref_mode: str,
+    device: torch.device,
+) -> tuple[list[tuple[str, torch.Tensor]], torch.Tensor]:
+    """Lift folded AdaLN to LoRA (`unfolded`) or align/re-center `.set_weight` (`folded`)."""
+    _validate_adaln_shapes(w_folded, base_w, mean_cpu, basis_cpu, label)
+
     def _compute(calc_device: torch.device) -> tuple[list[tuple[str, torch.Tensor]], torch.Tensor]:
         bw_dev = base_w.to(calc_device, torch.float32)
         mean_dev = mean_cpu.to(calc_device, torch.float32)
-        cur_basis = aligned_basis_cpu
 
         if w_folded is None:
-            basis_out = basis_cpu if cur_basis is None else cur_basis
+            basis_out = basis_cpu if aligned_basis_cpu is None else aligned_basis_cpu
             assert b_folded is not None
-            b_unfolded = (
+            b_adj = (
                 b_folded.to(calc_device, torch.float32) - bw_dev @ mean_dev
             ).to(dtype=b_folded.dtype).cpu().contiguous()
             del bw_dev, mean_dev
-            return [(f"{label}.bias.set_weight", b_unfolded)], basis_out
+            return [(f"{label}.bias.set_weight", b_adj)], basis_out
 
         wf_dev = w_folded.to(calc_device, torch.float32)
-        if cur_basis is None:
-            raw_basis_dev = basis_cpu.to(calc_device, torch.float32)
-            proj = bw_dev @ raw_basis_dev.T
-            signs = torch.where((wf_dev * proj).sum(dim=0) >= 0, 1.0, -1.0)
-            basis_dev = raw_basis_dev * signs[:, None]
-            cur_basis = basis_dev.cpu().contiguous()
-            del raw_basis_dev, proj, signs
-        else:
-            basis_dev = cur_basis.to(calc_device, torch.float32)
+        basis_dev, cur_basis = _resolve_aligned_basis(
+            wf_dev, bw_dev, basis_cpu, aligned_basis_cpu, calc_device
+        )
+
+        if ref_mode == "folded":
+            w_target_dev = wf_dev @ basis_dev
+            outputs: list[tuple[str, torch.Tensor]] = [
+                (
+                    f"{label}.set_weight",
+                    w_target_dev.to(dtype=w_folded.dtype).cpu().contiguous(),
+                )
+            ]
+            if b_folded is not None:
+                b_adj = (
+                    b_folded.to(calc_device, torch.float32) - w_target_dev @ mean_dev
+                ).to(dtype=b_folded.dtype).cpu().contiguous()
+                outputs.append((f"{label}.bias.set_weight", b_adj))
+            elif float(mean_dev.norm().item()) >= 1e-3:
+                diff_b = (
+                    (bw_dev - w_target_dev) @ mean_dev
+                ).to(dtype=w_folded.dtype).cpu().contiguous()
+                outputs.append((f"{label}.diff_b", diff_b))
+            del bw_dev, mean_dev, wf_dev, basis_dev, w_target_dev
+            return outputs, cur_basis
 
         lora_b_f32 = wf_dev - bw_dev @ basis_dev.T
         lora_a = basis_dev.to(dtype=w_folded.dtype).cpu().contiguous()
         lora_b = lora_b_f32.to(dtype=w_folded.dtype).cpu().contiguous()
 
         lora_mean_shift = lora_b_f32 @ (basis_dev @ mean_dev)
-        outputs: list[tuple[str, torch.Tensor]] = [
+        outputs = [
             (f"{label}.lora_A.weight", lora_a),
             (f"{label}.lora_B.weight", lora_b),
         ]
@@ -631,7 +743,7 @@ def convert_minimax_h3_diffusers_lora(
         keys = list(handler.keys())
         source_count = len(keys)
         units = _build_plan(keys)
-        units, ref_handler, mean_cpu, basis_cpu = _prepare_adaln_unfolding(
+        units, ref_handler, mean_cpu, basis_cpu, ref_mode = _prepare_adaln_unfolding(
             handler, units, reference_model_path, compute_device
         )
         aligned_basis_cpu: torch.Tensor | None = None
@@ -645,13 +757,21 @@ def convert_minimax_h3_diffusers_lora(
             }
         )
         if basis_cpu is not None:
-            metadata["modelutils_adaln_unfold"] = f"rank{basis_cpu.shape[0]}_affine_to_lora"
+            if ref_mode == "folded":
+                metadata["modelutils_adaln_align"] = (
+                    f"rank{basis_cpu.shape[0]}_folded_to_reference"
+                )
+            else:
+                metadata["modelutils_adaln_unfold"] = (
+                    f"rank{basis_cpu.shape[0]}_affine_to_lora"
+                )
 
         progress = comfy.utils.ProgressBar(len(units))
         output_count = 0
         fused_qkv_count = 0
         set_weight_count = 0
         unfolded_adaln_count = 0
+        aligned_adaln_count = 0
 
         with atomic_uel_writer(output_path, metadata) as writer:
             for unit in units:
@@ -686,7 +806,7 @@ def convert_minimax_h3_diffusers_lora(
                             b_folded = (
                                 tensors[unit.bias_source] if unit.bias_source is not None else None
                             )
-                            outputs, aligned_basis_cpu = _unfold_adaln_unit(
+                            outputs, aligned_basis_cpu = _transform_adaln_unit(
                                 w_folded,
                                 b_folded,
                                 base_w,
@@ -694,6 +814,7 @@ def convert_minimax_h3_diffusers_lora(
                                 basis_cpu,
                                 aligned_basis_cpu,
                                 unit.target,
+                                ref_mode,
                                 compute_device,
                             )
                             writer.write_batch(outputs)
@@ -701,7 +822,11 @@ def convert_minimax_h3_diffusers_lora(
                             if unit.bias_source is not None:
                                 set_weight_count += 1
                             if weight_src is not None:
-                                unfolded_adaln_count += 1
+                                if ref_mode == "folded":
+                                    set_weight_count += 1
+                                    aligned_adaln_count += 1
+                                else:
+                                    unfolded_adaln_count += 1
                             del outputs, w_folded, b_folded
                         finally:
                             del base_w
@@ -764,6 +889,7 @@ def convert_minimax_h3_diffusers_lora(
         f"Fused QKV modules: {fused_qkv_count}",
         f"Full replacement tensors (.set_weight): {set_weight_count}",
         f"Unfolded AdaLN LoRA modules: {unfolded_adaln_count}",
+        f"Aligned folded AdaLN modules: {aligned_adaln_count}",
         f"Output size: {os.path.getsize(output_path)} bytes",
         f"Output: {output_path}",
     ]
@@ -779,7 +905,7 @@ class MiniMaxH3DiffusersLoRAConvert(io.ComfyNode):
             node_id="MiniMaxH3DiffusersLoRAConvert",
             display_name="MiniMax H3 Diffusers LoRA Convert",
             category="ModelUtils/LoRA",
-            description="Converts Diffusers/PEFT MiniMax H3 LoRAs and full non-LoRA replacement weights/biases to ComfyUI's native layout (lossless block-diagonal QKV, SwiGLU-aligned MLP, .set_weight patches, and optional AdaLN rank unfolding for unpruned models).",
+            description="Converts Diffusers/PEFT MiniMax H3 LoRAs and full non-LoRA replacement weights/biases to ComfyUI's native layout (lossless block-diagonal QKV, SwiGLU-aligned MLP, .set_weight patches, and optional AdaLN adaptation to unfolded or differently-folded reference models).",
             inputs=[
                 io.Combo.Input(
                     "lora_name",
@@ -796,7 +922,7 @@ class MiniMaxH3DiffusersLoRAConvert(io.ComfyNode):
                     options=["None"] + list(folder_paths.get_filename_list("diffusion_models")),
                     default="None",
                     optional=True,
-                    tooltip="Optional unpruned MiniMax H3 base model (such as minimax_h3_fl2va_bf16) used to lift folded rank-8 AdaLN weights into rank-8 LoRA factors for unfolded models.",
+                    tooltip="Optional MiniMax H3 base model: select an unpruned model (e.g. minimax_h3_fl2va_bf16) to unfold rank-8 AdaLN weights into LoRA factors, or a pruned/folded model to align centered-PCA AdaLN weights/biases to its exact adaln_t_table basis.",
                 ),
             ],
             outputs=[
