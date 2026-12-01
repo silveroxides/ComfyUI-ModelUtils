@@ -491,6 +491,11 @@ class MiniMaxH3FoldAdaLN(io.ComfyNode):
                     default="cuda",
                     tooltip="Hardware device used to perform the math. Use cuda (GPU) for speed, or cpu if you run low on VRAM.",
                 ),
+                io.Boolean.Input(
+                    "centered",
+                    default=True,
+                    tooltip="Center the time-embedding curve before SVD and fold W @ mean into AdaLN biases (required to match Comfy-Org/MiniMax-H3 FL2VA pruned models and pi-H3 adapters). Disable only for legacy uncentered ref2va folds.",
+                ),
                 io.String.Input(
                     "exclude_patterns",
                     default="",
@@ -501,11 +506,6 @@ class MiniMaxH3FoldAdaLN(io.ComfyNode):
                     "include_mode",
                     default=False,
                     tooltip="Invert the exclude filter: only fold layers matching the pattern, and keep everything else untouched.",
-                ),
-                io.Boolean.Input(
-                    "centered",
-                    default=True,
-                    tooltip="Center the time-embedding curve before SVD and fold W @ mean into AdaLN biases (required to match Comfy-Org/MiniMax-H3 FL2VA pruned models and pi-H3 adapters). Disable only for legacy uncentered ref2va folds.",
                 ),
             ],
             outputs=[
@@ -525,9 +525,9 @@ class MiniMaxH3FoldAdaLN(io.ComfyNode):
         curve_rank: int = 8,
         curve_grid: int = 1025,
         process_device: str = "cuda",
+        centered: bool = True,
         exclude_patterns: str = "",
         include_mode: bool = False,
-        centered: bool = True,
     ) -> io.NodeOutput:
         input_path = folder_paths.get_full_path_or_raise(
             "diffusion_models", model_name
