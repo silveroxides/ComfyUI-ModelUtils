@@ -224,3 +224,189 @@ def test_bare_lora_ab_without_weight_suffix_supported(converter, tmp_path):
     assert "diffusion_model.token_refiner.blocks.0.mlp.fc1.lora_A.weight" in converted
     assert "diffusion_model.token_refiner.blocks.0.mlp.fc1.lora_B.weight" in converted
 
+
+def test_full_replacement_weights_and_biases_convert_to_set_weight(converter, tmp_path):
+    import comfy.lora
+
+    source = tmp_path / "source_hybrid_adapter.safetensors"
+    output = tmp_path / "output_hybrid_adapter.safetensors"
+
+    tensors = {
+        "transformer_blocks.0.attn.to_out.0.lora_A.weight": torch.ones((2, 3), dtype=torch.float32),
+        "transformer_blocks.0.attn.to_out.0.lora_B.weight": torch.full((3, 2), 2.0, dtype=torch.float32),
+        "transformer_blocks.0.adaln_proj.linear.weight": torch.full((12, 8), 0.5, dtype=torch.float16),
+        "audio_proj_out.weight": torch.full((4, 6), 1.5, dtype=torch.float16),
+        "audio_proj_out.bias": torch.tensor([0.1, 0.2, 0.3, 0.4], dtype=torch.float16),
+        "proj_out.weight": torch.full((8, 6), -0.5, dtype=torch.float16),
+        "proj_out.bias": torch.zeros((8,), dtype=torch.float16),
+        "norm_out.norm.weight": torch.ones((6,), dtype=torch.float16),
+        "norm_out.linear.weight": torch.full((12, 8), 0.25, dtype=torch.float16),
+        "norm_out.linear.bias": torch.full((12,), 0.75, dtype=torch.float16),
+        "time_embedder.table": torch.full((16, 8), 0.125, dtype=torch.float32),
+        "token_refiner.final_norm.weight": torch.ones((6,), dtype=torch.bfloat16),
+    }
+    save_file(tensors, str(source))
+
+    report = converter.convert_minimax_h3_diffusers_lora(str(source), str(output))
+    assert "MiniMax H3 Diffusers LoRA conversion complete" in report
+    assert "Full replacement tensors (.set_weight): 10" in report
+    converted = load_file(str(output))
+
+    expected_keys = {
+        "diffusion_model.blocks.0.attn.out_proj.lora_A.weight",
+        "diffusion_model.blocks.0.attn.out_proj.lora_B.weight",
+        "diffusion_model.blocks.0.adaln_proj.linear.set_weight",
+        "diffusion_model.final_layer.audio_out.set_weight",
+        "diffusion_model.final_layer.audio_out.bias.set_weight",
+        "diffusion_model.final_layer.video_out.set_weight",
+        "diffusion_model.final_layer.video_out.bias.set_weight",
+        "diffusion_model.final_layer.norm.set_weight",
+        "diffusion_model.final_layer.adaln_proj.linear.set_weight",
+        "diffusion_model.final_layer.adaln_proj.linear.bias.set_weight",
+        "diffusion_model.adaln_t_table.set_weight",
+        "diffusion_model.token_refiner.final_norm.set_weight",
+    }
+    assert set(converted.keys()) == expected_keys
+    assert torch.equal(
+        converted["diffusion_model.final_layer.audio_out.bias.set_weight"],
+        tensors["audio_proj_out.bias"],
+    )
+
+    # Verify native ComfyUI model_lora_keys_unet / load_lora consumes every key.
+    model_sd_keys = [
+        "diffusion_model.blocks.0.attn.out_proj.weight",
+        "diffusion_model.blocks.0.adaln_proj.linear.weight",
+        "diffusion_model.final_layer.audio_out.weight",
+        "diffusion_model.final_layer.audio_out.bias",
+        "diffusion_model.final_layer.video_out.weight",
+        "diffusion_model.final_layer.video_out.bias",
+        "diffusion_model.final_layer.norm.weight",
+        "diffusion_model.final_layer.adaln_proj.linear.weight",
+        "diffusion_model.final_layer.adaln_proj.linear.bias",
+        "diffusion_model.adaln_t_table",
+        "diffusion_model.token_refiner.final_norm.weight",
+    ]
+    key_map = {}
+    for k in model_sd_keys:
+        if k.endswith(".weight"):
+            key_map[k[:-len(".weight")]] = k
+        else:
+            key_map[k] = k
+    patches = comfy.lora.load_lora(converted, key_map, log_missing=False)
+    assert set(patches.keys()) == set(model_sd_keys)
+    assert patches["diffusion_model.final_layer.audio_out.bias"][0] == "set"
+
+
+def test_full_replacement_swiglu_qkv_norms_and_folded_bias(converter, tmp_path):
+    source = tmp_path / "source_full_specials.safetensors"
+    output = tmp_path / "output_full_specials.safetensors"
+
+    fc1_val = torch.full((2, 3), 1.0, dtype=torch.float16)
+    fc1_gate = torch.full((2, 3), 2.0, dtype=torch.float16)
+    q_w = torch.full((2, 3), 1.0, dtype=torch.float16)
+    k_w = torch.full((2, 3), 2.0, dtype=torch.float16)
+    v_w = torch.full((2, 3), 3.0, dtype=torch.float16)
+
+    tensors = {
+        "transformer_blocks.0.ff.net.0.proj.weight": torch.cat([fc1_val, fc1_gate], dim=0),
+        "transformer_blocks.0.attn.to_q.weight": q_w,
+        "transformer_blocks.0.attn.to_k.weight": k_w,
+        "transformer_blocks.0.attn.to_v.weight": v_w,
+        "transformer_blocks.0.adaln_proj.folded_bias": torch.full((6,), 0.5, dtype=torch.float16),
+        "transformer_blocks.1.norm1.weight": torch.ones((3,), dtype=torch.float16),
+        "transformer_blocks.1.norm2.weight": torch.full((3,), 2.0, dtype=torch.float16),
+        "transformer_blocks.1.attn.norm_q.weight": torch.full((3,), 3.0, dtype=torch.float16),
+        "transformer_blocks.1.attn.norm_k.weight": torch.full((3,), 4.0, dtype=torch.float16),
+        "norm_out.folded_bias": torch.full((6,), -0.25, dtype=torch.float16),
+    }
+    save_file(tensors, str(source))
+
+    report = converter.convert_minimax_h3_diffusers_lora(str(source), str(output))
+    assert "Fused QKV modules: 1" in report
+    converted = load_file(str(output))
+
+    fc1_set = converted["diffusion_model.blocks.0.mlp.fc1.set_weight"]
+    assert torch.equal(fc1_set[:2], fc1_gate)
+    assert torch.equal(fc1_set[2:], fc1_val)
+
+    qkv_set = converted["diffusion_model.blocks.0.attn.qkv_proj.set_weight"]
+    assert torch.equal(qkv_set, torch.cat([q_w, k_w, v_w], dim=0))
+
+    assert "diffusion_model.blocks.0.adaln_proj.linear.bias.set_weight" in converted
+    assert "diffusion_model.blocks.1.norm1.set_weight" in converted
+    assert "diffusion_model.blocks.1.norm2.set_weight" in converted
+    assert "diffusion_model.blocks.1.attn.q_norm.set_weight" in converted
+    assert "diffusion_model.blocks.1.attn.k_norm.set_weight" in converted
+    assert "diffusion_model.final_layer.adaln_proj.linear.bias.set_weight" in converted
+
+
+def test_lora_weight_and_full_bias_can_coexist_on_same_module(converter, tmp_path):
+    source = tmp_path / "coexist.safetensors"
+    output = tmp_path / "coexist_out.safetensors"
+    save_file(
+        {
+            "audio_proj_out.lora_A.weight": torch.ones((2, 4), dtype=torch.float32),
+            "audio_proj_out.lora_B.weight": torch.ones((3, 2), dtype=torch.float32),
+            "audio_proj_out.bias": torch.full((3,), 0.25, dtype=torch.float32),
+        },
+        str(source),
+    )
+
+    converter.convert_minimax_h3_diffusers_lora(str(source), str(output))
+    converted = load_file(str(output))
+    assert set(converted.keys()) == {
+        "diffusion_model.final_layer.audio_out.lora_A.weight",
+        "diffusion_model.final_layer.audio_out.lora_B.weight",
+        "diffusion_model.final_layer.audio_out.bias.set_weight",
+    }
+
+
+def test_rejects_dwd_and_conflicting_or_incomplete_full_keys(converter, tmp_path):
+    dwd_path = tmp_path / "dwd.safetensors"
+    save_file({"dwd_norm_out.linear.weight": torch.ones((4, 2))}, str(dwd_path))
+    with pytest.raises(ValueError, match="DWD"):
+        converter.convert_minimax_h3_diffusers_lora(
+            str(dwd_path), str(tmp_path / "unused.safetensors")
+        )
+
+    conflict_path = tmp_path / "conflict.safetensors"
+    save_file(
+        {
+            "audio_proj_out.lora_A.weight": torch.ones((2, 4)),
+            "audio_proj_out.lora_B.weight": torch.ones((3, 2)),
+            "audio_proj_out.weight": torch.ones((3, 4)),
+        },
+        str(conflict_path),
+    )
+    with pytest.raises(ValueError, match="Conflicting"):
+        converter.convert_minimax_h3_diffusers_lora(
+            str(conflict_path), str(tmp_path / "unused.safetensors")
+        )
+
+    qkv_path = tmp_path / "incomplete_full_qkv.safetensors"
+    save_file({"transformer_blocks.0.attn.to_q.weight": torch.ones((2, 3))}, str(qkv_path))
+    with pytest.raises(ValueError, match="Incomplete Q/K/V full weight group"):
+        converter.convert_minimax_h3_diffusers_lora(
+            str(qkv_path), str(tmp_path / "unused.safetensors")
+        )
+
+    dup_bias_path = tmp_path / "dup_bias.safetensors"
+    save_file(
+        {
+            "norm_out.linear.bias": torch.ones((4,)),
+            "norm_out.folded_bias": torch.ones((4,)),
+        },
+        str(dup_bias_path),
+    )
+    with pytest.raises(ValueError, match="duplicate ComfyUI module keys"):
+        converter.convert_minimax_h3_diffusers_lora(
+            str(dup_bias_path), str(tmp_path / "unused.safetensors")
+        )
+
+    unsupported_path = tmp_path / "unsupported_suffix.safetensors"
+    save_file({"audio_proj_out.weird": torch.ones((4,))}, str(unsupported_path))
+    with pytest.raises(ValueError, match="unsupported key"):
+        converter.convert_minimax_h3_diffusers_lora(
+            str(unsupported_path), str(tmp_path / "unused.safetensors")
+        )
+
