@@ -48,7 +48,9 @@ def _is_float_dtype(dtype: torch.dtype) -> bool:
 def _fmt(value: float | None) -> str:
     if value is None or not math.isfinite(value):
         return "N/A"
-    return f"{value:.6g}"
+    rounded = float(f"{value:.6g}")
+    text = f"{rounded:.12f}".rstrip("0").rstrip(".")
+    return "0" if text in ("", "-0") else text
 
 
 def _shape_text(shape: tuple[int, ...]) -> str:
