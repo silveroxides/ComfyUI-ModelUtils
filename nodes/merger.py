@@ -20,6 +20,8 @@ from .uel_io import atomic_uel_writer, stream_work_units
 from .lora_alpha import lora_alpha_scale
 from .artifact_paths import canonical_model_artifact_path
 
+_MERGER_CHUNK_ELEMENTS = 4_194_304
+
 
 def load_documentation_from_file(filename):
     """Loads documentation from a markdown file in the ../docs/ directory."""
@@ -110,16 +112,22 @@ class MergerLogic:
         primary_handler = handlers[primary_model_name]
         diffusion_quantizers = {}
         diffusion_maps = {}
-        if model_type == "diffusion_models":
+        if model_type != "loras":
             try:
                 diffusion_quantizers = {
                     name: DiffusionQuantization(handler, handler_paths[name], f"Model '{name}'")
                     for name, handler in handlers.items()
                 }
-                diffusion_maps = {
-                    name: diffusion_key_map(quantizer.data_keys, f"Merger model {name!r}")
-                    for name, quantizer in diffusion_quantizers.items()
-                }
+                if model_type == "diffusion_models":
+                    diffusion_maps = {
+                        name: diffusion_key_map(quantizer.data_keys, f"Merger model {name!r}")
+                        for name, quantizer in diffusion_quantizers.items()
+                    }
+                else:
+                    diffusion_maps = {
+                        name: {key: key for key in quantizer.data_keys}
+                        for name, quantizer in diffusion_quantizers.items()
+                    }
             except Exception:
                 for handler in handlers.values():
                     handler.__exit__(None, None, None)
@@ -131,7 +139,7 @@ class MergerLogic:
             metadata = primary_handler.metadata()
 
         low_bit_keys_by_name = {}
-        if model_type == "diffusion_models":
+        if model_type != "loras":
             low_bit_keys_by_name = {
                 name: {
                     logical
@@ -396,26 +404,99 @@ class MergerLogic:
                 elif model_type == "loras" and is_direct_diff_key(key) and cpu_tensor.ndim == 1:
                     target_dtype = torch.float32
 
-                if process_device == 'cuda':
-                    tensor_a = transfer_to_gpu_pinned(cpu_tensor, process_device, process_dtype)
-                else:
-                    tensor_a = cpu_tensor.to(device=process_device, dtype=process_dtype)
-                del cpu_tensor
-
-                # Check exclude patterns - use Model A only, no merge
+                # Check exclude patterns before device transfer to avoid moving huge skipped tensors
                 if preserve_model_a_1d or (
                     not _matches_any_pattern(key, exclude_patterns, glob_mode=glob_mode)
                     if include_mode else
                     _matches_any_pattern(key, exclude_patterns, glob_mode=glob_mode)
                 ):
-                    t = tensor_a.detach().to(target_dtype).cpu()
-
+                    t = cpu_tensor.detach().to(target_dtype).cpu().contiguous()
+                    del cpu_tensor
                     writer.write_batch([(key, t)])
                     pbar.update(1)
                     if not preserve_model_a_1d:
                         excluded_keys += 1
-                    del tensor_a
                     continue
+
+                # Row-chunked path for huge elementwise layers (e.g. embed_tokens, lm_head)
+                _chunk_elements = _MERGER_CHUNK_ELEMENTS
+                _chunkable_mode = (
+                    calc_mode in ("Weight-Sum", "Weight-Sum Cutoff")
+                    or (calc_mode == "Add-Difference" and not recipe_params.get("beta", 0))
+                )
+                _secondary_names = [
+                    model_names.get(f"model_{label.lower()}")
+                    for label in calc_mode_class.models_used
+                    if label != "A"
+                ]
+                _secondary_shapes_ok = all(
+                    (name, key) not in loaded or loaded[(name, key)].shape == cpu_tensor.shape
+                    for name in _secondary_names
+                )
+                if (
+                    _chunkable_mode
+                    and _secondary_shapes_ok
+                    and cpu_tensor.ndim >= 2
+                    and cpu_tensor.numel() > _chunk_elements
+                ):
+                    rows = cpu_tensor.shape[0]
+                    cols = max(1, cpu_tensor[0].numel())
+                    rows_per_chunk = max(1, _chunk_elements // cols)
+                    chunked_output = torch.empty(cpu_tensor.shape, dtype=target_dtype)
+                    chunk_skipped = False
+                    chunk_error = None
+                    layer_overrides = resolved_layer_parameters.get(logical_layer_names.get(key, key), {})
+                    for start in range(0, rows, rows_per_chunk):
+                        end = min(start + rows_per_chunk, rows)
+                        slice_a = cpu_tensor[start:end]
+                        if process_device == 'cuda':
+                            chunk_a = transfer_to_gpu_pinned(slice_a, process_device, process_dtype)
+                        else:
+                            chunk_a = slice_a.to(device=process_device, dtype=process_dtype)
+                        chunk_loaded = {
+                            (n, k): t[start:end]
+                            for (n, k), t in loaded.items()
+                            if k == key and t.shape == cpu_tensor.shape
+                        }
+                        chunk_params = {
+                            **recipe_params,
+                            **layer_overrides,
+                            '_tensor_a': chunk_a,
+                            '_tensor_a_shape': chunk_a.shape,
+                            '_tensor_a_dtype': chunk_a.dtype,
+                            'preloaded_tensors': chunk_loaded,
+                        }
+                        chunk_recipe = None
+                        try:
+                            chunk_recipe = calc_mode_class.create_recipe(key=key, **chunk_params)
+                            chunk_result = chunk_recipe.merge()
+                        except MissingTensorError as e:
+                            if mismatch_mode == MissingTensorBehavior.ERROR:
+                                raise ValueError(f"Layer mismatch error (mismatch_mode='error'): {e}")
+                            chunk_result = None
+                            chunk_error = e
+                        if chunk_result is None:
+                            chunk_result = chunk_a
+                            chunk_skipped = True
+                        chunked_output[start:end].copy_(chunk_result.detach().to(target_dtype).cpu())
+                        if chunk_recipe is not None:
+                            chunk_recipe.clean()
+                        del chunk_a, chunk_loaded, chunk_params, chunk_result, chunk_recipe
+                    del cpu_tensor
+                    if chunk_error is not None:
+                        error_keys.append(key)
+                    if chunk_skipped:
+                        skipped_keys += 1
+                    writer.write_batch([(key, chunked_output)])
+                    pbar.update(1)
+                    del chunked_output
+                    continue
+
+                if process_device == 'cuda':
+                    tensor_a = transfer_to_gpu_pinned(cpu_tensor, process_device, process_dtype)
+                else:
+                    tensor_a = cpu_tensor.to(device=process_device, dtype=process_dtype)
+                del cpu_tensor
 
                 # Pass tensor_a metadata to recipes for zeros mode and fallback
                 layer_recipe_params = {

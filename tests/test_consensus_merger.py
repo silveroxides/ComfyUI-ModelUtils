@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
 
@@ -1356,6 +1357,39 @@ def test_diffusion_cwb_guarded_quantized_primary_is_saved_dense(monkeypatch, tmp
     torch.testing.assert_close(tensors["layer.weight"].float(), torch.tensor([2.0, 4.0]))
 
 
+@pytest.mark.parametrize(
+    ("model_type", "stem"),
+    [
+        ("text_encoders", "model.layers.0.self_attn.q_proj"),
+        ("checkpoints", "model.diffusion_model.layer"),
+        ("embeddings", "emb.layer"),
+    ],
+)
+def test_non_diffusion_cwb_decodes_quantized_and_preserves_keys(
+    monkeypatch, tmp_path, cwb, model_type, stem,
+):
+    a = tmp_path / f"{model_type}_quant_a.safetensors"
+    b = tmp_path / f"{model_type}_quant_b.safetensors"
+    quant = torch.tensor(list(json.dumps({"format": "int8_tensorwise"}).encode()), dtype=torch.uint8)
+    save_file({
+        f"{stem}.weight": torch.tensor([1, 2], dtype=torch.int8),
+        f"{stem}.weight_scale": torch.tensor(2.0),
+        f"{stem}.comfy_quant": quant,
+    }, str(a), metadata={"_quantization_metadata": json.dumps({"layers": {stem: {"format": "int8_tensorwise"}}})})
+    save_file({f"{stem}.weight": torch.tensor([6.0, 12.0])}, str(b))
+    _patch_io(monkeypatch, cwb, tmp_path, {"a": str(a), "b": str(b)})
+
+    result = cwb.ConsensusMergerLogic.execute(
+        ["a", "b"], model_type, _params(f"cwb_{model_type}_quant"),
+    )
+    out_path = _result_path(tmp_path, model_type, result)
+    tensors = load_file(str(out_path))
+    assert list(tensors) == [f"{stem}.weight"]
+    torch.testing.assert_close(tensors[f"{stem}.weight"].float(), torch.tensor([4.0, 8.0]))
+    with safe_open(str(out_path), framework="pt", device="cpu") as output:
+        assert "_quantization_metadata" not in (output.metadata() or {})
+
+
 def test_two_input_preserves_secondary_only_tensor_exactly(monkeypatch, tmp_path, cwb):
     a = tmp_path / "secondary_a.safetensors"
     b = tmp_path / "secondary_b.safetensors"
@@ -1802,3 +1836,51 @@ def test_alpha_bearing_low_bit_lora_factors_are_rejected(monkeypatch, tmp_path, 
         cwb.ConsensusMergerLogic.execute(
             ["a", "b"], "loras", _params("alpha_low_bit"), lora_mode=True
         )
+
+
+@pytest.mark.parametrize("consensus_type", ["mean", "median"])
+@pytest.mark.parametrize("contributors", [2, 3])
+def test_chunked_cwb_merge_matches_unchunked_and_diagnostics(
+    monkeypatch, cwb, consensus_type, contributors,
+):
+    torch.manual_seed(13)
+    tensors = [torch.randn(19, 8) for _ in range(contributors)]
+    if contributors == 3:
+        tensors[2] = tensors[2][:11]
+    settings = cwb.CWBSettings(
+        consensus_type=consensus_type,
+        alignment_method="index",
+        similarity_threshold=-0.5,
+        alignment_threshold=0.0,
+        power_alpha=2.0,
+        diversity_beta=0.3,
+        global_scale=1.0,
+        soft_comfort_bandpass=False,
+        dynamic_similarity_contrast=True,
+        rescale_norm=True,
+        position_weight=0.0,
+        preserve_common_prefix=False,
+    )
+    diag_full = cwb.CWBDiagnostics()
+    expected = cwb._merge_tensors_to_cpu(
+        tensors, settings, "cpu", torch.float32,
+        allow_similarity_alignment=False, diagnostics=diag_full,
+    )
+
+    monkeypatch.setattr(cwb, "_CWB_CHUNK_ELEMENTS", 24)
+    diag_chunked = cwb.CWBDiagnostics()
+    actual = cwb._merge_tensors_to_cpu(
+        tensors, settings, "cpu", torch.float32,
+        allow_similarity_alignment=False, diagnostics=diag_chunked,
+    )
+
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+    assert diag_chunked.weighting_groups == diag_full.weighting_groups
+    assert diag_chunked.anchor_only_groups == diag_full.anchor_only_groups
+    assert diag_chunked.weighting_contributors == diag_full.weighting_contributors
+    assert diag_chunked.accepted_weighting_contributors == diag_full.accepted_weighting_contributors
+    assert diag_chunked.all_rejected_fallbacks == diag_full.all_rejected_fallbacks
+    assert diag_chunked.zero_weight_fallbacks == diag_full.zero_weight_fallbacks
+    assert diag_chunked.consensus_similarity_sum == pytest.approx(diag_full.consensus_similarity_sum, rel=1e-5)
+    assert diag_chunked.dominant_weight_sum == pytest.approx(diag_full.dominant_weight_sum, rel=1e-5)
+    assert diag_chunked.effective_contributor_sum == pytest.approx(diag_full.effective_contributor_sum, rel=1e-5)

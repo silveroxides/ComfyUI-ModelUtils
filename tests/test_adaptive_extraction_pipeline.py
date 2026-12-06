@@ -379,3 +379,46 @@ def test_extraction_include_mode_selects_only_matching_layers(monkeypatch, tmp_p
     getattr(module, function_name)(str(first), str(second), "fixed", 1, 1, "cpu", "fp32", str(globbed), **common)
     with MemoryEfficientSafeOpen(str(globbed), low_memory=True) as result:
         assert list(result.keys()) == keys
+
+
+@pytest.mark.parametrize("is_dora", [False, True])
+def test_te_extraction_decodes_quantized_inputs_and_skips_sidecars(monkeypatch, tmp_path, is_dora):
+    module = _load_module("nodes.text_encoder_extract")
+    first, second, out = tmp_path / "te_a.safetensors", tmp_path / "te_b.safetensors", tmp_path / "te_out.safetensors"
+    stem = "model.layers.0.self_attn.q_proj"
+    quant = torch.tensor(list(json.dumps({"format": "int8_tensorwise"}).encode()), dtype=torch.uint8)
+    _write_uel(first, {
+        f"{stem}.weight": torch.tensor([[3, 3, 3, 3], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]], dtype=torch.int8),
+        f"{stem}.weight_scale": torch.tensor(2.0),
+        f"{stem}.comfy_quant": quant,
+        "isolated.weight": torch.eye(4, dtype=torch.int8),
+    })
+    _write_uel(second, {
+        f"{stem}.weight": torch.tensor([[1, 1, 1, 1], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]], dtype=torch.int8),
+        f"{stem}.weight_scale": torch.tensor(2.0),
+        f"{stem}.comfy_quant": quant,
+        "isolated.weight": torch.eye(4, dtype=torch.int8) * 2,
+    })
+    monkeypatch.setattr(module, "prepare_for_large_operation", lambda *args: None)
+    monkeypatch.setattr(module, "cleanup_after_operation", lambda: None)
+
+    module.extract_te_from_files(
+        str(first), str(second), "fixed", 1, 1, "cpu", "fp32", str(out),
+        is_dora=is_dora, linear_max_rank=1, conv_max_rank=1, force_clear_cache=False,
+    )
+    with MemoryEfficientSafeOpen(str(out), low_memory=True) as result:
+        keys = set(result.keys())
+        expected_base = "text_encoders.transformer.model.layers.0.self_attn.q_proj"
+        assert f"{expected_base}.lora_A.weight" in keys
+        assert f"{expected_base}.lora_B.weight" in keys
+        if is_dora:
+            assert f"{expected_base}.dora_scale" in keys
+        assert not any("comfy_quant" in k or "weight_scale" in k or "isolated" in k for k in keys)
+        if not is_dora:
+            loaded = {k: t for batch in result.async_stream(
+                [f"{expected_base}.lora_A.weight", f"{expected_base}.lora_B.weight"],
+                batch_size=2, prefetch_batches=1, pin_memory=False,
+            ) for k, t in batch}
+            delta = loaded[f"{expected_base}.lora_B.weight"] @ loaded[f"{expected_base}.lora_A.weight"]
+            expected = torch.tensor([[4.0, 4.0, 4.0, 4.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]])
+            torch.testing.assert_close(delta, expected, atol=1e-4, rtol=1e-4)

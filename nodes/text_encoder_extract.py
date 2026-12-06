@@ -19,6 +19,7 @@ from .uel_io import atomic_uel_writer
 from .artifact_paths import canonical_model_artifact_path
 from .extraction_stream import dora_difference, lora_difference, paired_async_tensors, retry_cuda_oom_on_cpu
 from .layer_parameters import parameter_input, resolve_layer_parameters
+from .quantization_guard import DiffusionQuantization
 
 # Import SVD rank utilities from standard lora extract file to avoid duplication
 from .lora_extract_svd import (
@@ -105,9 +106,16 @@ def extract_te_from_files(
     handler_b = MemoryEfficientSafeOpen(model_b_path, low_memory=lazy_load)
 
     try:
-        keys_a = set(handler_a.keys())
-        keys_b = set(handler_b.keys())
-        weight_keys = sorted(k for k in keys_a if k.endswith(".weight"))
+        quantization_a = DiffusionQuantization(handler_a, model_a_path, "TE Extract model A")
+        quantization_b = DiffusionQuantization(handler_b, model_b_path, "TE Extract model B")
+        keys_a = set(quantization_a.data_keys)
+        keys_b = set(quantization_b.data_keys)
+        weight_keys = sorted(
+            k for k in keys_a
+            if k.endswith(".weight")
+            and k not in quantization_a.isolated_low_bit_keys
+            and k not in quantization_b.isolated_low_bit_keys
+        )
         if mode == "fixed":
             profile = "extract:fixed"
             defaults = {"linear_dim": linear_param, "conv_dim": conv_param,
@@ -284,7 +292,12 @@ def extract_te_from_files(
         writer = writer_context.__enter__()
         try:
             stream = paired_async_tensors(
-                handler_a, handler_b, work_units, pin_memory=str(device).startswith("cuda")
+                handler_a,
+                handler_b,
+                work_units,
+                pin_memory=str(device).startswith("cuda"),
+                quantization_a=quantization_a,
+                quantization_b=quantization_b,
             )
             for key, cpu_a, cpu_b in tqdm(stream, total=len(work_units), desc="Extracting TE Layers", unit="layers"):
                 status, layer_sd = _process_layer(key, cpu_a, cpu_b)

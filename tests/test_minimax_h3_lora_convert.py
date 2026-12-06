@@ -131,6 +131,110 @@ def test_rejects_incomplete_qkv_group(converter, tmp_path):
         )
 
 
+def test_partial_qkv_lora_zero_pads_missing_projections(converter, tmp_path):
+    import comfy.lora
+
+    source_tensors = _make_source_tensors("transformer_blocks.49")
+    # Keep only to_k and to_v (drop to_q), matching partial-QKV adapters such as ref2va block 49.
+    partial_kv = {
+        k: v
+        for k, v in source_tensors.items()
+        if ".attn.to_k." in k or ".attn.to_v." in k
+    }
+    src_path = tmp_path / "partial_kv.safetensors"
+    out_path = tmp_path / "partial_kv_out.safetensors"
+    save_file(partial_kv, str(src_path))
+
+    report = converter.convert_minimax_h3_diffusers_lora(str(src_path), str(out_path))
+    assert "Fused QKV modules: 1" in report
+    assert "Partial QKV modules zero-padded: 1" in report
+
+    converted = load_file(str(out_path))
+    down = converted["diffusion_model.blocks.49.attn.qkv_proj.lora_A.weight"]
+    up = converted["diffusion_model.blocks.49.attn.qkv_proj.lora_B.weight"]
+
+    # Present K (rank 2) + V (rank 2) -> compact rank 4, full 3 * 2 = 6 output rows
+    assert down.shape == (4, 3)
+    assert up.shape == (6, 4)
+
+    expected_delta = torch.cat(
+        [
+            torch.zeros((2, 3), dtype=torch.float32),
+            partial_kv["transformer_blocks.49.attn.to_k.lora_B.default.weight"]
+            @ partial_kv["transformer_blocks.49.attn.to_k.lora_A.default.weight"],
+            partial_kv["transformer_blocks.49.attn.to_v.lora_B.default.weight"]
+            @ partial_kv["transformer_blocks.49.attn.to_v.lora_A.default.weight"],
+        ],
+        dim=0,
+    )
+    assert torch.allclose(up @ down, expected_delta, atol=1e-5, rtol=1e-5)
+
+    # Verify ComfyUI LoRA loading applies zero delta to Q and exact deltas to K and V.
+    target_key = "diffusion_model.blocks.49.attn.qkv_proj.weight"
+    patches = comfy.lora.load_lora(
+        converted,
+        {"diffusion_model.blocks.49.attn.qkv_proj": target_key},
+        log_missing=False,
+    )
+    assert set(patches.keys()) == {target_key}
+    base_weight = torch.arange(18, dtype=torch.float32).reshape(6, 3)
+    patched = comfy.lora.calculate_weight(
+        [(1.0, patches[target_key], 1.0, None, None)],
+        base_weight.clone(),
+        target_key,
+    )
+    assert torch.allclose(patched[:2], base_weight[:2], atol=1e-5, rtol=1e-5)
+    assert torch.allclose(patched - base_weight, expected_delta, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("present_parts", [("q", "v"), ("q", "k"), ("q",), ("k",), ("v",)])
+def test_partial_qkv_lora_all_subsets_exact(converter, tmp_path, present_parts):
+    original = _make_source_tensors("transformer_blocks.7")
+    subset = {
+        k: v
+        for k, v in original.items()
+        if any(f".attn.to_{p}." in k for p in present_parts)
+    }
+    src_path = tmp_path / f"partial_{'_'.join(present_parts)}.safetensors"
+    out_path = tmp_path / f"partial_{'_'.join(present_parts)}_out.safetensors"
+    save_file(subset, str(src_path))
+
+    converter.convert_minimax_h3_diffusers_lora(str(src_path), str(out_path))
+    converted = load_file(str(out_path))
+    down = converted["diffusion_model.blocks.7.attn.qkv_proj.lora_A.weight"]
+    up = converted["diffusion_model.blocks.7.attn.qkv_proj.lora_B.weight"]
+
+    assert down.shape == (2 * len(present_parts), 3)
+    assert up.shape == (6, 2 * len(present_parts))
+
+    expected_chunks = []
+    for p in ("q", "k", "v"):
+        if p in present_parts:
+            expected_chunks.append(
+                subset[f"transformer_blocks.7.attn.to_{p}.lora_B.default.weight"]
+                @ subset[f"transformer_blocks.7.attn.to_{p}.lora_A.default.weight"]
+            )
+        else:
+            expected_chunks.append(torch.zeros((2, 3), dtype=torch.float32))
+    assert torch.allclose(up @ down, torch.cat(expected_chunks, dim=0), atol=1e-5, rtol=1e-5)
+
+
+def test_partial_qkv_lora_rejects_ambiguous_output_dims(converter, tmp_path):
+    tensors = {
+        "transformer_blocks.0.attn.to_k.lora_A.weight": torch.ones((2, 3), dtype=torch.float32),
+        "transformer_blocks.0.attn.to_k.lora_B.weight": torch.ones((4, 2), dtype=torch.float32),
+        "transformer_blocks.0.attn.to_v.lora_A.weight": torch.ones((2, 3), dtype=torch.float32),
+        "transformer_blocks.0.attn.to_v.lora_B.weight": torch.ones((6, 2), dtype=torch.float32),
+    }
+    src_path = tmp_path / "ambiguous_qkv.safetensors"
+    save_file(tensors, str(src_path))
+
+    with pytest.raises(ValueError, match="Cannot infer missing Q/K/V LoRA output dimension"):
+        converter.convert_minimax_h3_diffusers_lora(
+            str(src_path), str(tmp_path / "unused.safetensors")
+        )
+
+
 def test_rejects_unsupported_module(converter, tmp_path):
     source = {"unknown_layer.lora_A.weight": torch.ones(2, 2), "unknown_layer.lora_B.weight": torch.ones(2, 2)}
     path = tmp_path / "unknown.safetensors"

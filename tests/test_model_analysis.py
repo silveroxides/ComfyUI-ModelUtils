@@ -422,6 +422,45 @@ def test_diffusion_analysis_rejects_duplicate_prefix_variants(monkeypatch, tmp_p
         analysis.ModelAnalysisLogic.execute("a", "b", "diffusion_models", _params())
 
 
+@pytest.mark.parametrize(
+    ("model_type", "stem"),
+    [
+        ("text_encoders", "model.layers.0.self_attn.q_proj"),
+        ("checkpoints", "model.diffusion_model.layer"),
+        ("embeddings", "emb.layer"),
+    ],
+)
+def test_non_diffusion_analysis_decodes_quantized_and_preserves_keys(
+    monkeypatch, tmp_path, analysis, model_type, stem,
+):
+    quant = torch.tensor(list(json.dumps({"format": "int8_tensorwise"}).encode()), dtype=torch.uint8)
+    paths = {name: str(tmp_path / f"{model_type}_{name}.safetensors") for name in ("a", "b")}
+    save_file({
+        f"{stem}.weight": torch.tensor([1, 2], dtype=torch.int8),
+        f"{stem}.weight_scale": torch.tensor(2.0),
+        f"{stem}.comfy_quant": quant,
+        "dense.weight": torch.tensor([2.0, 4.0]),
+    }, paths["a"])
+    save_file({
+        f"{stem}.weight": torch.tensor([3, 6], dtype=torch.int8),
+        f"{stem}.weight_scale": torch.tensor(2.0),
+        f"{stem}.comfy_quant": quant,
+        "dense.weight": torch.tensor([4.0, 8.0]),
+    }, paths["b"])
+    monkeypatch.setattr(analysis.folder_paths, "get_full_path", lambda _, name: paths[name])
+    monkeypatch.setattr(analysis, "prepare_for_large_operation", lambda *args, **kwargs: None)
+    monkeypatch.setattr(analysis, "cleanup_after_operation", lambda: None)
+
+    _, _, metrics_csv, _ = analysis.ModelAnalysisLogic.execute(
+        "a", "b", model_type, _params(),
+    )
+
+    rows = {row["key"]: row for row in csv.DictReader(StringIO(metrics_csv))}
+    assert set(rows) == {f"{stem}.weight", "dense.weight"}
+    assert float(rows[f"{stem}.weight"]["MAE"]) == pytest.approx(6.0)
+    assert float(rows["dense.weight"]["MAE"]) == pytest.approx(3.0)
+
+
 def test_embedding_similarity_alignment_is_explicit_opt_in(analysis):
     a = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
     b = torch.tensor([[0.0, 1.0], [1.0, 0.0]])
@@ -479,3 +518,20 @@ def test_failed_cpu_retry_names_layer_and_chains_oom(monkeypatch, analysis):
             "named.layer", torch.ones(1), torch.ones(1), "cuda", False, 1,
         )
     assert isinstance(caught.value.__cause__, torch.cuda.OutOfMemoryError)
+
+
+@pytest.mark.parametrize("shape", [(13, 5), (41,)])
+def test_chunked_analysis_matches_unchunked_exact(monkeypatch, analysis, shape):
+    torch.manual_seed(7)
+    a = torch.randn(shape)
+    b = a + torch.randn(shape) * 0.25
+    if len(shape) == 2:
+        b[3, 2] = float("nan")
+    raw_full, cwb_full, top_full = analysis._compute_pair_on_device(a, b, "cpu", False, 5)
+    monkeypatch.setattr(analysis, "_ANALYSIS_CHUNK_ELEMENTS", 12)
+    raw_chunked, cwb_chunked, top_chunked = analysis._compute_pair_on_device(a, b, "cpu", False, 5)
+
+    assert analysis._metrics(raw_chunked) == pytest.approx(analysis._metrics(raw_full), rel=1e-5, abs=1e-5)
+    assert cwb_chunked.values() == pytest.approx(cwb_full.values(), rel=1e-5, abs=1e-5)
+    assert [idx for _, idx, _, _ in top_chunked] == [idx for _, idx, _, _ in top_full]
+    assert [val for val, _, _, _ in top_chunked] == pytest.approx([val for val, _, _, _ in top_full])

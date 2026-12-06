@@ -596,6 +596,41 @@ class CWBDiagnostics:
             self.effective_contributor_max, effective
         )
 
+    def record_weighting_batch(
+        self,
+        similarities: torch.Tensor,
+        accepted: torch.Tensor,
+        weights: torch.Tensor,
+    ) -> None:
+        count = similarities.numel()
+        if not count:
+            return
+        self.weighting_contributors += count
+        self.accepted_weighting_contributors += int(accepted.sum().item())
+        self.consensus_similarity_sum += float(similarities.sum().item())
+        self.consensus_similarity_min = _optional_min(
+            self.consensus_similarity_min, float(similarities.min().item())
+        )
+        self.consensus_similarity_max = _optional_max(
+            self.consensus_similarity_max, float(similarities.max().item())
+        )
+        dominant = weights.max(dim=1).values
+        effective = 1.0 / weights.square().sum(dim=1).clamp_min(1e-12)
+        self.dominant_weight_sum += float(dominant.sum().item())
+        self.dominant_weight_min = _optional_min(
+            self.dominant_weight_min, float(dominant.min().item())
+        )
+        self.dominant_weight_max = _optional_max(
+            self.dominant_weight_max, float(dominant.max().item())
+        )
+        self.effective_contributor_sum += float(effective.sum().item())
+        self.effective_contributor_min = _optional_min(
+            self.effective_contributor_min, float(effective.min().item())
+        )
+        self.effective_contributor_max = _optional_max(
+            self.effective_contributor_max, float(effective.max().item())
+        )
+
     def render(self, preset_name: str, input_count: int, custom: bool) -> str:
         source = "connected custom configuration" if custom else preset_name
         lines = [
@@ -1481,6 +1516,163 @@ def _release_failed_cuda_operation() -> None:
         torch.cuda.empty_cache()
 
 
+_CWB_CHUNK_ELEMENTS = 4_194_304
+
+
+def _merge_consensus_batch(
+    stacked: torch.Tensor,
+    settings: CWBSettings,
+    *,
+    apply_global_scale: bool = True,
+    diagnostics: CWBDiagnostics | None = None,
+) -> torch.Tensor:
+    """Vectorized CWB merge for a batch of aligned row groups with shape [B, K, D]."""
+    batch_size, contributors, _ = stacked.shape
+    if contributors == 1:
+        merged = stacked[:, 0, :].clone()
+    else:
+        if diagnostics is not None:
+            diagnostics.weighting_groups += batch_size
+            if diagnostics.weight_sweep is not None:
+                for row in range(batch_size):
+                    diagnostics.weight_sweep.record(stacked[row])
+        if settings.consensus_type == "median":
+            consensus = (
+                torch.minimum(stacked[:, 0, :], stacked[:, 1, :])
+                if contributors == 2
+                else torch.median(stacked, dim=1).values
+            )
+        else:
+            consensus = torch.mean(stacked, dim=1)
+        stacked_norm = F.normalize(stacked, p=2, dim=2, eps=1e-8)
+        consensus_norm = F.normalize(consensus, p=2, dim=1, eps=1e-8)
+        similarities = (stacked_norm * consensus_norm.unsqueeze(1)).sum(dim=2)
+        weighted = similarities
+        if settings.dynamic_similarity_contrast:
+            min_sim = similarities.min(dim=1, keepdim=True).values
+            max_sim = similarities.max(dim=1, keepdim=True).values
+            has_span = max_sim > min_sim
+            weighted = torch.where(
+                has_span,
+                0.7 + 0.3 * (similarities - min_sim) / (max_sim - min_sim + 1e-8),
+                similarities,
+            )
+
+        mask = similarities >= settings.similarity_threshold
+        safe = weighted.clamp(min=0.0, max=1.0)
+        raw_weights = torch.pow(safe, settings.power_alpha)
+        if settings.diversity_beta > 0.0:
+            distance_base = 1.5 if settings.soft_comfort_bandpass else 1.001
+            raw_weights = raw_weights * torch.pow(
+                (distance_base - safe).clamp(min=0.0),
+                settings.diversity_beta,
+            )
+        row_weights = torch.where(mask, raw_weights, torch.zeros_like(raw_weights))
+        any_mask = mask.any(dim=1)
+        weight_sum = row_weights.sum(dim=1, keepdim=True)
+        valid_sum = any_mask.unsqueeze(1) & (weight_sum > 0)
+        uniform = torch.full_like(row_weights, 1.0 / contributors)
+        row_weights = torch.where(
+            valid_sum, row_weights / weight_sum.clamp_min(1e-30), uniform
+        )
+        if diagnostics is not None:
+            diagnostics.all_rejected_fallbacks += int((~any_mask).sum().item())
+            diagnostics.zero_weight_fallbacks += int(
+                (any_mask & (weight_sum.squeeze(1) <= 0)).sum().item()
+            )
+            diagnostics.record_weighting_batch(similarities, mask, row_weights)
+        merged = (stacked * row_weights.unsqueeze(2)).sum(dim=1)
+
+        if settings.rescale_norm:
+            average_norm = torch.norm(stacked, p=2, dim=2).mean(dim=1, keepdim=True)
+            merged_norm = torch.norm(merged, p=2, dim=1, keepdim=True)
+            merged = torch.where(
+                merged_norm > 0,
+                (merged / merged_norm.clamp_min(1e-30)) * average_norm,
+                merged,
+            )
+    if apply_global_scale and settings.global_scale != 1.0:
+        merged *= settings.global_scale
+    return merged
+
+
+def _merge_tensors_chunked_to_cpu(
+    tensors: list[torch.Tensor],
+    settings: CWBSettings,
+    device: str,
+    target_dtype: torch.dtype,
+    *,
+    reference_index: int = 0,
+    operation_label: str = "tensor",
+    diagnostics: CWBDiagnostics | None = None,
+) -> torch.Tensor:
+    """Row-chunked CWB merge for large index-aligned tensors with bounded memory."""
+    if any(tensor.ndim != tensors[0].ndim for tensor in tensors):
+        raise ValueError("CWB source tensors must have matching ranks.")
+    trailing_shapes = {tuple(tensor.shape[1:]) for tensor in tensors}
+    if len(trailing_shapes) != 1:
+        raise ValueError("CWB vector dimensions must match after alignment.")
+
+    ref = tensors[reference_index]
+    ref_rows = ref.shape[0]
+    trailing = tuple(ref.shape[1:])
+    if ref_rows == 0:
+        return torch.empty((0, *trailing), dtype=target_dtype)
+
+    cols = max(1, ref[0].numel())
+    rows_per_chunk = max(1, _CWB_CHUNK_ELEMENTS // (cols * max(1, len(tensors))))
+    boundaries = {0, ref_rows}
+    for tensor in tensors:
+        if 0 < tensor.shape[0] < ref_rows:
+            boundaries.add(tensor.shape[0])
+    sorted_bounds = sorted(boundaries)
+
+    output = torch.empty((ref_rows, *trailing), dtype=target_dtype)
+    active_device = device
+    fell_back = False
+
+    def run_chunk(slices: list[torch.Tensor], target_device: str) -> torch.Tensor:
+        compute_slices = [_to_compute(s, target_device).reshape(s.shape[0], -1) for s in slices]
+        try:
+            stacked = torch.stack(compute_slices, dim=1)
+            del compute_slices
+            merged = _merge_consensus_batch(stacked, settings, diagnostics=diagnostics)
+            del stacked
+            return merged.reshape(-1, *trailing).to(target_dtype).cpu()
+        finally:
+            if "compute_slices" in locals():
+                del compute_slices
+
+    for seg_start, seg_end in zip(sorted_bounds, sorted_bounds[1:]):
+        active_indices = [
+            index for index, tensor in enumerate(tensors) if tensor.shape[0] >= seg_end
+        ]
+        if diagnostics is not None and len(tensors) > 1 and len(active_indices) == 1:
+            diagnostics.anchor_only_groups += seg_end - seg_start
+        for start in range(seg_start, seg_end, rows_per_chunk):
+            end = min(start + rows_per_chunk, seg_end)
+            slices = [tensors[i][start:end] for i in active_indices]
+            try:
+                chunk_out = run_chunk(slices, active_device)
+            except torch.OutOfMemoryError:
+                if not str(active_device).startswith("cuda"):
+                    raise
+                _release_failed_cuda_operation()
+                active_device = "cpu"
+                if not fell_back:
+                    fell_back = True
+                    logging.warning(
+                        "[CWB Merge] CUDA OOM for '%s'; retrying remaining chunks on CPU.",
+                        operation_label,
+                    )
+                    if diagnostics is not None:
+                        diagnostics.cpu_fallbacks += 1
+                chunk_out = run_chunk(slices, "cpu")
+            output[start:end].copy_(chunk_out)
+            del chunk_out, slices
+    return output.contiguous()
+
+
 def _merge_tensors_to_cpu(
     tensors: list[torch.Tensor],
     settings: CWBSettings,
@@ -1493,6 +1685,23 @@ def _merge_tensors_to_cpu(
     diagnostics: CWBDiagnostics | None = None,
 ) -> torch.Tensor:
     """Own one tensor operation's GPU lifetime and return only its CPU result."""
+    if (
+        tensors
+        and tensors[0].ndim >= 2
+        and (settings.alignment_method == "index" or not allow_similarity_alignment)
+        and not settings.preserve_common_prefix
+        and max(tensor.numel() for tensor in tensors) > _CWB_CHUNK_ELEMENTS
+    ):
+        return _merge_tensors_chunked_to_cpu(
+            tensors,
+            settings,
+            device,
+            target_dtype,
+            reference_index=reference_index,
+            operation_label=operation_label,
+            diagnostics=diagnostics,
+        )
+
     def execute(target_device: str) -> torch.Tensor:
         compute_tensors = [_to_compute(tensor, target_device) for tensor in tensors]
         try:
@@ -1721,15 +1930,21 @@ class ConsensusMergerLogic:
         try:
             diffusion_quantizers = []
             diffusion_maps = []
-            if model_type == "diffusion_models":
+            if not lora_mode:
                 diffusion_quantizers = [
                     DiffusionQuantization(handler, path, f"CWB input {index + 1}")
                     for index, (handler, path) in enumerate(zip(handlers, paths))
                 ]
-                diffusion_maps = [
-                    diffusion_key_map(quantizer.data_keys, f"CWB input {index + 1}")
-                    for index, quantizer in enumerate(diffusion_quantizers)
-                ]
+                if model_type == "diffusion_models":
+                    diffusion_maps = [
+                        diffusion_key_map(quantizer.data_keys, f"CWB input {index + 1}")
+                        for index, quantizer in enumerate(diffusion_quantizers)
+                    ]
+                else:
+                    diffusion_maps = [
+                        {key: key for key in quantizer.data_keys}
+                        for quantizer in diffusion_quantizers
+                    ]
                 low_bit_sets = [
                     {logical for logical, physical in mapping.items()
                      if physical in quantizer.isolated_low_bit_keys}

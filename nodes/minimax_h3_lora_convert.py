@@ -59,6 +59,7 @@ class _ConversionUnit:
     target: str
     sources: tuple[str, ...]
     qkv: bool
+    qkv_parts: tuple[str, ...] = ()
     is_swiglu: bool = False
     set_weight: bool = False
     ref_weight_key: str | None = None
@@ -194,13 +195,19 @@ def _build_plan(keys: list[str]) -> list[_ConversionUnit]:
 
     qkv_units: list[_ConversionUnit] = []
     for target, parts in qkv_groups.items():
-        if set(parts.keys()) != {"q", "k", "v"}:
-            raise ValueError(f"Incomplete Q/K/V LoRA group for: {target}")
         if target in weight_targets:
             raise ValueError(f"Conflicting LoRA targets for: {target}")
         weight_targets.add(target)
-        sources = tuple(k for part in ("q", "k", "v") for k in parts[part])
-        qkv_units.append(_ConversionUnit(target=target, sources=sources, qkv=True))
+        present_parts = tuple(part for part in ("q", "k", "v") if part in parts)
+        sources = tuple(k for part in present_parts for k in parts[part])
+        qkv_units.append(
+            _ConversionUnit(
+                target=target,
+                sources=sources,
+                qkv=True,
+                qkv_parts=present_parts,
+            )
+        )
 
     full_qkv_groups: dict[str, dict[str, str]] = {}
     for key in full_keys:
@@ -269,44 +276,66 @@ def _validate_pair(down: torch.Tensor, up: torch.Tensor, label: str) -> None:
 def _convert_qkv(
     tensors: dict[str, torch.Tensor],
     sources: tuple[str, ...],
+    qkv_parts: tuple[str, ...] = ("q", "k", "v"),
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fuse separate Q, K, V LoRA factors into unified block-diagonal qkv_proj factors."""
-    pairs = [
-        (tensors[sources[i]], tensors[sources[i + 1]])
-        for i in range(0, 6, 2)
-    ]
-    for part, (down, up) in zip(("Q", "K", "V"), pairs):
-        _validate_pair(down, up, part)
+    """Fuse Q, K, V LoRA factors into block-diagonal qkv_proj factors, zero-padding missing parts."""
+    if not qkv_parts or len(sources) != 2 * len(qkv_parts):
+        raise ValueError(
+            f"Invalid Q/K/V LoRA unit mapping: parts={qkv_parts}, sources={len(sources)}"
+        )
 
-    in_dims = {down.shape[1] for down, _ in pairs}
-    if len(in_dims) != 1:
+    part_pairs: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    for idx, part in enumerate(qkv_parts):
+        down = tensors[sources[2 * idx]]
+        up = tensors[sources[2 * idx + 1]]
+        _validate_pair(down, up, part.upper())
+        part_pairs[part] = (down, up)
+
+    present = [part_pairs[part] for part in qkv_parts]
+    if len({down.shape[1] for down, _ in present}) != 1:
         raise ValueError("Q/K/V LoRA input dimensions do not match")
-
-    dtypes = {t.dtype for pair in pairs for t in pair}
-    if len(dtypes) != 1:
+    if len({t.dtype for pair in present for t in pair}) != 1:
         raise ValueError("Q/K/V LoRA dtypes do not match")
 
-    source_dtype = pairs[0][0].dtype
-    ranks = [down.shape[0] for down, _ in pairs]
-    output_dims = [up.shape[0] for _, up in pairs]
-    total_rank = sum(ranks)
-    total_out = sum(output_dims)
+    present_out_dims = {up.shape[0] for _, up in present}
+    if len(part_pairs) < 3:
+        if len(present_out_dims) != 1:
+            raise ValueError(
+                "Cannot infer missing Q/K/V LoRA output dimension when present parts have different output dimensions"
+            )
+        inferred_out_dim = next(iter(present_out_dims))
+    else:
+        inferred_out_dim = 0
 
-    # Concatenate down matrices vertically: [total_rank, in_dim]
-    exact_down = torch.cat([down for down, _ in pairs], dim=0).contiguous()
+    part_out_dims = {
+        part: (part_pairs[part][1].shape[0] if part in part_pairs else inferred_out_dim)
+        for part in ("q", "k", "v")
+    }
 
-    # Place up matrices block-diagonally: [total_out, total_rank]
+    source_dtype = present[0][0].dtype
+    source_device = present[0][1].device
+    total_rank = sum(down.shape[0] for down, _ in present)
+    total_out = sum(part_out_dims[part] for part in ("q", "k", "v"))
+
+    # Concatenate present down matrices vertically: [total_rank, in_dim]
+    exact_down = torch.cat([down for down, _ in present], dim=0).contiguous()
+
+    # Place present up matrices block-diagonally; missing Q/K/V slices remain zeros.
     exact_up = torch.zeros(
         (total_out, total_rank),
         dtype=source_dtype,
-        device=pairs[0][1].device,
+        device=source_device,
     )
     row = 0
     col = 0
-    for (_, part_up), out_dim, part_rank in zip(pairs, output_dims, ranks):
-        exact_up[row : row + out_dim, col : col + part_rank].copy_(part_up)
+    for part in ("q", "k", "v"):
+        out_dim = part_out_dims[part]
+        if part in part_pairs:
+            part_down, part_up = part_pairs[part]
+            part_rank = part_down.shape[0]
+            exact_up[row : row + out_dim, col : col + part_rank].copy_(part_up)
+            col += part_rank
         row += out_dim
-        col += part_rank
 
     return exact_down, exact_up.contiguous()
 
@@ -778,6 +807,8 @@ def convert_minimax_h3_diffusers_lora(
                 "modelutils_mlp_swiglu": "swapped_gate_value",
             }
         )
+        if any(unit.qkv and not unit.set_weight and len(unit.qkv_parts) < 3 for unit in units):
+            metadata["modelutils_partial_qkv"] = "zero_padded"
         if basis_cpu is not None:
             if ref_mode == "folded":
                 metadata["modelutils_adaln_align"] = (
@@ -791,6 +822,7 @@ def convert_minimax_h3_diffusers_lora(
         progress = comfy.utils.ProgressBar(len(units))
         output_count = 0
         fused_qkv_count = 0
+        partial_qkv_count = 0
         set_weight_count = 0
         unfolded_adaln_count = 0
         aligned_adaln_count = 0
@@ -870,8 +902,10 @@ def convert_minimax_h3_diffusers_lora(
                         set_weight_count += 1
                     else:
                         if unit.qkv:
-                            down, up = _convert_qkv(tensors, unit.sources)
+                            down, up = _convert_qkv(tensors, unit.sources, unit.qkv_parts)
                             fused_qkv_count += 1
+                            if len(unit.qkv_parts) < 3:
+                                partial_qkv_count += 1
                         elif unit.is_swiglu:
                             down_key, up_key = unit.sources
                             down, up = _convert_swiglu(
@@ -909,6 +943,7 @@ def convert_minimax_h3_diffusers_lora(
         f"Source tensors: {source_count}",
         f"Output tensors: {output_count}",
         f"Fused QKV modules: {fused_qkv_count}",
+        f"Partial QKV modules zero-padded: {partial_qkv_count}",
         f"Full replacement tensors (.set_weight): {set_weight_count}",
         f"Unfolded AdaLN LoRA modules: {unfolded_adaln_count}",
         f"Aligned folded AdaLN modules: {aligned_adaln_count}",

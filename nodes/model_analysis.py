@@ -215,6 +215,9 @@ def _row_cosines(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return (F.normalize(a, dim=1, eps=1e-8) * F.normalize(b, dim=1, eps=1e-8)).sum(1)
 
 
+_ANALYSIS_CHUNK_ELEMENTS = 4_194_304
+
+
 def _compute_raw(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -224,16 +227,25 @@ def _compute_raw(
     flat_b = b.reshape(-1)
     finite_a = torch.isfinite(flat_a)
     finite_b = torch.isfinite(flat_b)
-    finite = finite_a & finite_b
+    nonfinite_a = int((~finite_a).sum().item())
+    nonfinite_b = int((~finite_b).sum().item())
+    all_finite = nonfinite_a == 0 and nonfinite_b == 0
     raw = RawStats(
         total=flat_a.numel(),
-        nonfinite_a=int((~finite_a).sum().item()),
-        nonfinite_b=int((~finite_b).sum().item()),
+        nonfinite_a=nonfinite_a,
+        nonfinite_b=nonfinite_b,
     )
-    if not finite.any():
-        return raw, []
-    va = flat_a[finite]
-    vb = flat_b[finite]
+    if all_finite:
+        if flat_a.numel() == 0:
+            return raw, []
+        va, vb = flat_a, flat_b
+        finite = None
+    else:
+        finite = finite_a & finite_b
+        if not finite.any():
+            return raw, []
+        va = flat_a[finite]
+        vb = flat_b[finite]
     diff = va - vb
     abs_diff = diff.abs()
     raw.finite = va.numel()
@@ -249,7 +261,10 @@ def _compute_raw(
     raw.max_abs = float(abs_diff.max().item())
     if top_count <= 0:
         return raw, []
-    masked = torch.where(finite, (flat_a - flat_b).abs(), torch.full_like(flat_a, -1.0))
+    if all_finite:
+        masked = abs_diff
+    else:
+        masked = torch.where(finite, (flat_a - flat_b).abs(), torch.full_like(flat_a, -1.0))
     count = min(top_count, masked.numel())
     values, indices = torch.topk(masked, count)
     entries = []
@@ -280,8 +295,8 @@ def _greedy_alignment(similarities: torch.Tensor) -> tuple[torch.Tensor, torch.T
 
 
 def _consensus_affinities(left: torch.Tensor, right: torch.Tensor) -> tuple[torch.Tensor, ...]:
-    mean_consensus = (left + right) / 2.0
-    median_consensus = torch.median(torch.stack((left, right)), dim=0).values
+    mean_consensus = (left + right) * 0.5
+    median_consensus = torch.minimum(left, right)
     return (
         _row_cosines(left, mean_consensus),
         _row_cosines(right, mean_consensus),
@@ -349,6 +364,107 @@ def _compute_cwb(a: torch.Tensor, b: torch.Tensor, allow_alignment: bool) -> CWB
     return stats
 
 
+def _to_analysis_device(tensor: torch.Tensor, device: str) -> torch.Tensor:
+    if str(device).startswith("cuda"):
+        return transfer_to_gpu_pinned(tensor, device=device, dtype=torch.float32)
+    return tensor.to(device=device, dtype=torch.float32)
+
+
+def _compute_pair_chunked(
+    tensor_a: torch.Tensor,
+    tensor_b: torch.Tensor,
+    device: str,
+    top_count: int,
+) -> tuple[RawStats, CWBStats, list[tuple[float, int, float, float]]]:
+    raw_total = RawStats()
+    cwb_total = CWBStats()
+    top_entries: list[tuple[float, int, float, float]] = []
+
+    if tensor_a.ndim >= 2:
+        rows = tensor_a.shape[0]
+        cols = max(1, tensor_a[0].numel())
+        rows_per_chunk = max(1, _ANALYSIS_CHUNK_ELEMENTS // cols)
+        for start in range(0, rows, rows_per_chunk):
+            end = min(start + rows_per_chunk, rows)
+            chunk_a = _to_analysis_device(tensor_a[start:end], device)
+            chunk_b = _to_analysis_device(tensor_b[start:end], device)
+            try:
+                chunk_raw, chunk_top = _compute_raw(chunk_a, chunk_b, top_count)
+                raw_total.add(chunk_raw)
+                if chunk_top:
+                    offset = start * cols
+                    top_entries.extend(
+                        (val, idx + offset, va, vb) for val, idx, va, vb in chunk_top
+                    )
+                    if len(top_entries) > top_count:
+                        top_entries = heapq.nlargest(
+                            top_count, top_entries, key=lambda item: (item[0], -item[1])
+                        )
+                cwb_total.add(_compute_cwb(chunk_a, chunk_b, False))
+            finally:
+                del chunk_a, chunk_b
+        return raw_total, cwb_total, top_entries
+
+    flat_a = tensor_a.reshape(-1)
+    flat_b = tensor_b.reshape(-1)
+    total = flat_a.numel()
+    dot_ab = norm_a2 = norm_b2 = 0.0
+    dot_am = dot_bm = norm_m2 = 0.0
+    dot_ad = dot_bd = norm_d2 = 0.0
+    all_finite = True
+    for start in range(0, total, _ANALYSIS_CHUNK_ELEMENTS):
+        end = min(start + _ANALYSIS_CHUNK_ELEMENTS, total)
+        chunk_a = _to_analysis_device(flat_a[start:end], device)
+        chunk_b = _to_analysis_device(flat_b[start:end], device)
+        try:
+            chunk_raw, chunk_top = _compute_raw(chunk_a, chunk_b, top_count)
+            raw_total.add(chunk_raw)
+            if chunk_raw.nonfinite_a or chunk_raw.nonfinite_b:
+                all_finite = False
+            if chunk_top:
+                top_entries.extend(
+                    (val, idx + start, va, vb) for val, idx, va, vb in chunk_top
+                )
+                if len(top_entries) > top_count:
+                    top_entries = heapq.nlargest(
+                        top_count, top_entries, key=lambda item: (item[0], -item[1])
+                    )
+            if all_finite:
+                dot_ab += chunk_raw.dot
+                norm_a2 += chunk_raw.sum_a2
+                norm_b2 += chunk_raw.sum_b2
+                mean_c = (chunk_a + chunk_b) * 0.5
+                dot_am += float((chunk_a * mean_c).sum().item())
+                dot_bm += float((chunk_b * mean_c).sum().item())
+                norm_m2 += float((mean_c * mean_c).sum().item())
+                del mean_c
+                med_c = torch.minimum(chunk_a, chunk_b)
+                dot_ad += float((chunk_a * med_c).sum().item())
+                dot_bd += float((chunk_b * med_c).sum().item())
+                norm_d2 += float((med_c * med_c).sum().item())
+                del med_c
+        finally:
+            del chunk_a, chunk_b
+
+    if all_finite and total > 0:
+        eps = 1e-8
+        na = max(math.sqrt(max(norm_a2, 0.0)), eps)
+        nb = max(math.sqrt(max(norm_b2, 0.0)), eps)
+        nm = max(math.sqrt(max(norm_m2, 0.0)), eps)
+        nd = max(math.sqrt(max(norm_d2, 0.0)), eps)
+        pair_val = dot_ab / (na * nb)
+        cwb_total.rows = 1
+        cwb_total.affinity_rows = 1
+        cwb_total.pair_sum = pair_val
+        cwb_total.pair_min = pair_val
+        cwb_total.pair_max = pair_val
+        cwb_total.mean_aff_a = dot_am / (na * nm)
+        cwb_total.mean_aff_b = dot_bm / (nb * nm)
+        cwb_total.median_aff_a = dot_ad / (na * nd)
+        cwb_total.median_aff_b = dot_bd / (nb * nd)
+    return raw_total, cwb_total, top_entries
+
+
 def _compute_pair_on_device(
     tensor_a: torch.Tensor,
     tensor_b: torch.Tensor,
@@ -356,12 +472,10 @@ def _compute_pair_on_device(
     allow_alignment: bool,
     top_count: int,
 ) -> tuple[RawStats, CWBStats, list[tuple[float, int, float, float]]]:
-    if str(device).startswith("cuda"):
-        a = transfer_to_gpu_pinned(tensor_a, device=device, dtype=torch.float32)
-        b = transfer_to_gpu_pinned(tensor_b, device=device, dtype=torch.float32)
-    else:
-        a = tensor_a.to(device=device, dtype=torch.float32)
-        b = tensor_b.to(device=device, dtype=torch.float32)
+    if not (allow_alignment and tensor_a.ndim >= 2) and tensor_a.numel() > _ANALYSIS_CHUNK_ELEMENTS:
+        return _compute_pair_chunked(tensor_a, tensor_b, device, top_count)
+    a = _to_analysis_device(tensor_a, device)
+    b = _to_analysis_device(tensor_b, device)
     raw, top = _compute_raw(a, b, top_count)
     cwb = _compute_cwb(a, b, allow_alignment)
     return raw, cwb, top
@@ -842,7 +956,7 @@ class ModelAnalysisLogic:
         handlers = [MemoryEfficientSafeOpen(path, low_memory=True) for path in paths]
         try:
             diffusion_quantizers = []
-            if model_type == "diffusion_models":
+            if not lora_mode:
                 diffusion_quantizers = [
                     DiffusionQuantization(handler, path, f"Input {index + 1} ({path})")
                     for index, (handler, path) in enumerate(zip(handlers, paths))
@@ -862,7 +976,7 @@ class ModelAnalysisLogic:
                 diffusion_quantizers[1].data_keys if diffusion_quantizers else handlers[1].keys()
             )
             diffusion_maps = None
-            if diffusion_quantizers:
+            if model_type == "diffusion_models":
                 diffusion_maps = (
                     diffusion_key_map(keys_a, "Model Analysis input A"),
                     diffusion_key_map(keys_b, "Model Analysis input B"),

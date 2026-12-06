@@ -233,6 +233,58 @@ def test_three_diffusion_models_match_across_prefixes(monkeypatch, tmp_path, mod
     torch.testing.assert_close(output["layer.weight"], torch.tensor([2.0, 2.0]))
 
 
+@pytest.mark.parametrize(
+    ("model_type", "stem"),
+    [
+        ("text_encoders", "model.layers.0.self_attn.q_proj"),
+        ("checkpoints", "model.diffusion_model.quant"),
+        ("embeddings", "emb.quant"),
+    ],
+)
+def test_non_diffusion_merge_decodes_quantized_and_preserves_keys(
+    monkeypatch, tmp_path, modules, model_type, stem,
+):
+    merger, operations = modules
+    paths = {name: str(tmp_path / f"{model_type}_{name}.safetensors") for name in ("a", "b")}
+    quant = torch.tensor(list(json.dumps({"format": "int8_tensorwise"}).encode()), dtype=torch.uint8)
+    save_file({
+        f"{stem}.weight": torch.tensor([1, 2], dtype=torch.int8),
+        f"{stem}.weight_scale": torch.tensor(2.0),
+        f"{stem}.comfy_quant": quant,
+        "dense.weight": torch.tensor([2.0, 4.0]),
+    }, paths["a"], metadata={"_quantization_metadata": json.dumps({"layers": {stem: {"format": "int8_tensorwise"}}})})
+    save_file({
+        f"{stem}.weight": torch.tensor([3, 6], dtype=torch.int8),
+        f"{stem}.weight_scale": torch.tensor(2.0),
+        f"{stem}.comfy_quant": quant,
+        "dense.weight": torch.tensor([6.0, 8.0]),
+    }, paths["b"])
+
+    monkeypatch.setattr(merger.folder_paths, "get_full_path", lambda _kind, name: paths.get(name))
+    monkeypatch.setattr(merger.folder_paths, "get_folder_paths", lambda _kind: [str(tmp_path)])
+    monkeypatch.setattr(merger.folder_paths, "models_dir", str(tmp_path))
+    monkeypatch.setattr(merger, "prepare_for_large_operation", lambda *args: None)
+    monkeypatch.setattr(merger, "cleanup_after_operation", lambda: None)
+    params = _params(f"quantized_{model_type}_merge")
+    params.update({"model_a": "a", "model_b": "b"})
+
+    merger.MergerLogic.execute_merge(
+        {"model_a": "a", "model_b": "b"}, "Weight-Sum",
+        operations.TWO_MODEL_MODES, params, model_type,
+    )
+
+    output_path = tmp_path / model_type / f"quantized_{model_type}_merge.safetensors"
+    result = load_file(str(output_path))
+    key = f"{stem}.weight"
+    assert set(result) == {key, "dense.weight"}
+    assert result[key].tolist() == pytest.approx([4.0, 8.0])
+    assert result[key].dtype == torch.float32
+    assert result["dense.weight"].tolist() == pytest.approx([4.0, 6.0])
+    with safe_open(str(output_path), framework="pt", device="cpu") as output:
+        metadata = output.metadata()
+    assert metadata in (None, {})
+
+
 def test_prunekeys_include_mode_and_uel_streaming(monkeypatch, tmp_path):
     prunekeys = _module("nodes.prunekeys")
     for cls in (
@@ -282,3 +334,35 @@ def test_prunekeys_include_mode_and_uel_streaming(monkeypatch, tmp_path):
     ).result[0]
     kept_tensors = load_file(str(tmp_path / "diffusion_models" / rel_kept))
     assert set(kept_tensors) == {"layers.0.attn.weight", "layers.1.attn.weight"}
+
+
+def test_chunked_generic_merge_matches_unchunked(monkeypatch, tmp_path, modules):
+    merger, operations = modules
+    torch.manual_seed(11)
+    paths = {name: str(tmp_path / f"chunk_{name}.safetensors") for name in ("a", "b")}
+    save_file({"embed_tokens.weight": torch.randn(17, 6)}, paths["a"])
+    save_file({"embed_tokens.weight": torch.randn(17, 6)}, paths["b"])
+    monkeypatch.setattr(merger.folder_paths, "get_full_path", lambda _kind, name: paths.get(name))
+    monkeypatch.setattr(merger.folder_paths, "get_folder_paths", lambda _kind: [str(tmp_path)])
+    monkeypatch.setattr(merger.folder_paths, "models_dir", str(tmp_path))
+    monkeypatch.setattr(merger, "prepare_for_large_operation", lambda *args: None)
+    monkeypatch.setattr(merger, "cleanup_after_operation", lambda: None)
+
+    params_full = _params("chunk_full")
+    params_full.update({"model_a": "a", "model_b": "b"})
+    merger.MergerLogic.execute_merge(
+        {"model_a": "a", "model_b": "b"}, "Weight-Sum",
+        operations.TWO_MODEL_MODES, params_full, "text_encoders",
+    )
+
+    monkeypatch.setattr(merger, "_MERGER_CHUNK_ELEMENTS", 18)
+    params_chunked = _params("chunk_split")
+    params_chunked.update({"model_a": "a", "model_b": "b"})
+    merger.MergerLogic.execute_merge(
+        {"model_a": "a", "model_b": "b"}, "Weight-Sum",
+        operations.TWO_MODEL_MODES, params_chunked, "text_encoders",
+    )
+
+    full = load_file(str(tmp_path / "text_encoders" / "chunk_full.safetensors"))
+    chunked = load_file(str(tmp_path / "text_encoders" / "chunk_split.safetensors"))
+    torch.testing.assert_close(chunked["embed_tokens.weight"], full["embed_tokens.weight"])
