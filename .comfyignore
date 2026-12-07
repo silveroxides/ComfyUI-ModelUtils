@@ -1,4 +1,6 @@
 tests/
 nodes/downloader_nodes.py
 nodes/downloader_utils.py
+/AGENTS.md
+/AGENTS-LOCAL.md
 

@@ -1,5 +1,4 @@
 # Repo specific
-AGENTS.MD
 custom_nodes.examples.md
 
 # Byte-compiled / optimized / DLL files
@@ -187,3 +186,6 @@ old_sessions/
 
 # local untracked files
 /*.jsonl
+
+# Machine-local agent instructions
+AGENTS-LOCAL.md

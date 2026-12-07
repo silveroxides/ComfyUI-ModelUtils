@@ -78,3 +78,7 @@ python_tests = ["tests/test_minimax_h3_lora_convert.py"]
 [groups.minimax_h3_fold]
 paths = ["nodes/minimax_h3_fold.py"]
 python_tests = ["tests/test_minimax_h3_fold.py"]
+
+[groups.test_reporting]
+paths = ["tests/conftest.py"]
+python_tests = ["tests/test_conftest_reporting.py"]

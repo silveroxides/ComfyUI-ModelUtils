@@ -1,8 +1,11 @@
 def pytest_report_teststatus(report, config):
-    """Pytest hook: emit only 'F' for failed tests and nothing for passing/skipped tests."""
-    if report.when in ("setup", "call") and report.failed:
-        return "failed", "F", "FAILED"
-    if report.passed:
+    """Suppress passing/skipping ticker letters while preserving pytest phase accounting."""
+    if report.when == "call" and report.passed and not hasattr(report, "wasxfail"):
         return "passed", "", ""
-    if report.skipped:
+    if (
+        report.when in ("setup", "call")
+        and report.skipped
+        and not hasattr(report, "wasxfail")
+    ):
         return "skipped", "", ""
+    return None
