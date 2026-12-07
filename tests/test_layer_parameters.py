@@ -55,9 +55,19 @@ def test_patterns_preserve_groups_spaces_escapes_and_lines(rules_module):
     "(layer) a:1e309", "(layer) a:1a:2", "(layer) a:1,", "(layer) a:1,,b:2",
     "(layer) a:1 # comment", "(layer) a:1 a:2", "(layer) a:1 rubbish",
 ])
-def test_invalid_syntax_errors_at_configurator(rules_module, text):
-    with pytest.raises(ValueError, match="line 1"):
-        rules_module.LayerParameterConfiguration.execute(text)
+def test_invalid_syntax_defers_error_to_receiver(rules_module, text):
+    output = rules_module.LayerParameterConfiguration.execute(text)
+    assert output.args[1] == rules_module.documentation()
+    assert isinstance(output.args[0], rules_module.LayerParameterRules)
+    with pytest.raises(ValueError, match="Example Node: .*line 1"):
+        rules_module.resolve_layer_parameters(output.args[0], "extract:fixed", ["qkv_proj"], {}, node_name="Example Node")
+
+
+@pytest.mark.parametrize("text", ["", "\n# comment only\n"])
+def test_empty_deferred_rules_resolve_empty(rules_module, text):
+    output = rules_module.LayerParameterConfiguration.execute(text)
+    assert output.args[1] == rules_module.documentation()
+    assert rules_module.resolve_layer_parameters(output.args[0], "extract:fixed", ["qkv_proj"], {}, node_name="Example Node") == {}
 
 
 @pytest.mark.parametrize("assignments, message", [
@@ -150,7 +160,7 @@ def test_merge_aliases_mode_restrictions_and_quantiles(rules_module):
 def test_configurator_documentation_and_socket_types(rules_module):
     module = rules_module
     schema = module.LayerParameterConfiguration.define_schema()
-    assert [item.id for item in schema.inputs] == ["rules", "glob_patterns"]
+    assert [item.id for item in schema.inputs] == ["rules", "glob_patterns", "execution_mode"]
     config, docs = module.LayerParameterConfiguration.execute("(layer) a:32")
     assert isinstance(config, module.LayerParameterRules)
     assert docs.startswith("# Per-layer parameter rules")
@@ -163,3 +173,63 @@ def test_configurator_documentation_and_socket_types(rules_module):
         for parameter in module.parameter_bindings(profile):
             assert parameter.name in widget.tooltip
             assert parameter.name in docs
+
+
+def test_documentation_only_mode_skips_validation_and_blocks_receivers(rules_module):
+    import asyncio
+    from comfy_execution.graph_utils import ExecutionBlocker
+    import execution
+
+    result = rules_module.LayerParameterConfiguration.execute(
+        "invalid rule without parens",
+        glob_patterns=False,
+        execution_mode="DOCUMENTATION ONLY",
+    )
+    blocker, docs = result.args
+    assert isinstance(blocker, ExecutionBlocker)
+    assert blocker.message is None
+    assert docs == rules_module.documentation()
+
+    async def _exercise():
+        config_outputs, _, _, _ = await execution.get_output_data(
+            "prompt-doc",
+            "cfg-1",
+            rules_module.LayerParameterConfiguration,
+            {
+                "rules": ["(broken"],
+                "glob_patterns": [False],
+                "execution_mode": ["DOCUMENTATION ONLY"],
+            },
+        )
+        assert isinstance(config_outputs[0][0], ExecutionBlocker)
+        assert config_outputs[1][0] == rules_module.documentation()
+
+        called = []
+
+        class _Downstream:
+            FUNCTION = "run"
+            RETURN_TYPES = ("STRING",)
+
+            def run(self, value):
+                called.append(value)
+                return (value,)
+
+        blocked_out, _, _, _ = await execution.get_output_data(
+            "prompt-doc",
+            "recv-1",
+            _Downstream(),
+            {"value": config_outputs[0]},
+        )
+        assert isinstance(blocked_out[0][0], ExecutionBlocker)
+        assert called == []
+
+        doc_out, _, _, _ = await execution.get_output_data(
+            "prompt-doc",
+            "preview-1",
+            _Downstream(),
+            {"value": config_outputs[1]},
+        )
+        assert doc_out == [[rules_module.documentation()]]
+        assert called == [rules_module.documentation()]
+
+    asyncio.run(_exercise())

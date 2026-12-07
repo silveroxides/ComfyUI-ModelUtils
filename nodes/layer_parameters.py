@@ -6,6 +6,7 @@ import math
 import re
 
 from comfy_api.latest import io
+from comfy_execution.graph_utils import ExecutionBlocker
 
 
 LAYER_PARAMETERS = io.Custom("MODELUTILS_LAYER_PARAMETERS")
@@ -21,8 +22,9 @@ class LayerParameterRule:
 
 @dataclass(frozen=True)
 class LayerParameterRules:
-    rules: tuple[LayerParameterRule, ...]
+    rules: tuple[LayerParameterRule, ...] = ()
     glob_patterns: bool = False
+    raw_text: str | None = None
 
 
 @dataclass(frozen=True)
@@ -167,11 +169,16 @@ def _validated_value(parameter, value, context):
 
 
 def resolve_layer_parameters(layer_parameters, profile, layers, defaults, *, node_name):
-    """Validate against header-only target names and return matched scalar overrides."""
+    """Parse deferred rules if present, validate target names, and return matched scalar overrides."""
     if layer_parameters is None:
         return {}
     if not isinstance(layer_parameters, LayerParameterRules):
         raise TypeError(f"{node_name}: layer_parameters must come from Layer Parameter Configuration.")
+    if layer_parameters.raw_text is not None:
+        try:
+            layer_parameters = parse_rules(layer_parameters.raw_text, layer_parameters.glob_patterns)
+        except ValueError as exc:
+            raise ValueError(f"{node_name}: {exc}") from exc
     if not layer_parameters.rules:
         return {}
     bindings = parameter_bindings(profile)
@@ -273,12 +280,15 @@ class LayerParameterConfiguration(io.ComfyNode):
             category="ModelUtils/Configuration",
             description="Configure per-layer numeric overrides for standard merging, extraction and LoRA resizing.",
             inputs=[
-                io.String.Input("rules", default="", multiline=True, tooltip="One (pattern) name:value rule per line. Short aliases or full names are accepted; separate assignments with whitespace or commas. See Documentation for receiver-specific bindings."),
+                io.String.Input("rules", default="", multiline=True, tooltip="One (pattern) name:value rule per line. Short aliases or full names are accepted; separate assignments with whitespace or commas. Syntax and layer validation happen in connected receiving nodes."),
                 io.Boolean.Input("glob_patterns", default=False, tooltip="Use case-sensitive glob substring matching instead of regex substring search. Independent of receiving nodes' exclusion-filter syntax."),
+                io.Combo.Input("execution_mode", options=["CONFIGURE", "DOCUMENTATION ONLY"], default="CONFIGURE", tooltip="CONFIGURE forwards rules for connected receiving nodes to parse and validate; DOCUMENTATION ONLY outputs documentation without running connected receivers."),
             ],
             outputs=[LAYER_PARAMETERS.Output(display_name="layer_parameters"), io.String.Output(display_name="documentation")],
         )
 
     @classmethod
-    def execute(cls, rules="", glob_patterns=False):
-        return io.NodeOutput(parse_rules(rules, glob_patterns), documentation())
+    def execute(cls, rules="", glob_patterns=False, execution_mode="CONFIGURE"):
+        if execution_mode == "DOCUMENTATION ONLY":
+            return io.NodeOutput(ExecutionBlocker(None), documentation())
+        return io.NodeOutput(LayerParameterRules((), glob_patterns, raw_text=rules), documentation())
