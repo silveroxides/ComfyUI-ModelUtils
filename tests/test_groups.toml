@@ -18,12 +18,25 @@ paths = [
 ]
 python_tests = ["tests/test_artifact_paths.py"]
 
-[groups.cwb]
-paths = ["nodes/consensus_merger.py", "nodes/cwb_model_graft.py", "nodes/cwb_delta_lora_merger.py", "run_cwb_api_workflow.py", "run_cwb_preset_sweep.py"]
-python_tests = [
-  "tests/test_consensus_merger.py", "tests/test_cwb_model_graft.py", "tests/test_cwb_api_runner.py",
-  "tests/test_cwb_delta_lora_merger.py", "tests/test_cwb_preset_sweep.py",
-]
+[groups.consensus_merger]
+paths = ["nodes/consensus_merger.py"]
+python_tests = ["tests/test_consensus_merger.py"]
+
+[groups.cwb_model_graft]
+paths = ["nodes/cwb_model_graft.py"]
+python_tests = ["tests/test_cwb_model_graft.py"]
+
+[groups.cwb_delta_lora_merger]
+paths = ["nodes/cwb_delta_lora_merger.py"]
+python_tests = ["tests/test_cwb_delta_lora_merger.py"]
+
+[groups.cwb_api_runner]
+paths = ["run_cwb_api_workflow.py"]
+python_tests = ["tests/test_cwb_api_runner.py"]
+
+[groups.cwb_preset_sweep]
+paths = ["run_cwb_preset_sweep.py"]
+python_tests = ["tests/test_cwb_preset_sweep.py"]
 
 [groups.model_analysis]
 paths = ["nodes/model_analysis.py", "run_model_analysis_api_workflow.py"]
@@ -41,14 +54,19 @@ paths = [
 ]
 python_tests = ["tests/test_adaptive_extraction_pipeline.py", "tests/test_knee_partial_svd.py"]
 
-[groups.lora_merge]
-paths = [
-  "nodes/cwb_delta_lora_merger.py", "nodes/device_utils.py", "nodes/lodestone_merger.py", "nodes/lora_alpha.py",
-  "nodes/lora_merger.py", "nodes/quantization_guard.py", "nodes/uel_io.py",
-]
+[groups.lodestone_merger]
+paths = ["nodes/lodestone_merger.py"]
+python_tests = ["tests/test_lodestone_merger.py"]
+
+[groups.lora_merger]
+paths = ["nodes/lora_merger.py"]
+python_tests = ["tests/test_lora_diff_dtype_contract.py", "tests/test_lora_merger_async.py"]
+
+[groups.lora_shared_utils]
+paths = ["nodes/device_utils.py", "nodes/lora_alpha.py", "nodes/quantization_guard.py", "nodes/uel_io.py"]
 python_tests = [
   "tests/test_lora_diff_dtype_contract.py", "tests/test_lora_merger_async.py",
-  "tests/test_cwb_delta_lora_merger.py", "tests/test_lodestone_merger.py", "tests/test_lora_quantization_guard.py",
+  "tests/test_lora_quantization_guard.py",
 ]
 
 [groups.lora_resize]
@@ -60,8 +78,12 @@ paths = ["nodes/merger.py", "nodes/prunekeys.py"]
 python_tests = ["tests/test_merger_filters.py"]
 
 [groups.layer_parameters]
-paths = ["nodes/layer_parameters.py", "nodes/merger.py", "nodes/lora_extract_svd.py", "nodes/dora_extract_wd.py", "nodes/dora_learned_wd.py", "nodes/text_encoder_extract.py", "nodes/lora_resize.py", "__init__.py"]
-python_tests = ["tests/test_layer_parameters.py", "tests/test_layer_parameter_receivers.py", "tests/test_layer_parameter_extraction.py", "tests/test_layer_parameter_resize.py", "tests/test_merger_filters.py"]
+paths = ["nodes/layer_parameters.py", "__init__.py"]
+python_tests = ["tests/test_layer_parameters.py", "tests/test_layer_parameter_receivers.py", "tests/test_layer_parameter_extraction.py", "tests/test_layer_parameter_resize.py"]
+
+[groups.layer_parameter_receivers]
+paths = ["nodes/merger.py", "nodes/lora_extract_svd.py", "nodes/dora_extract_wd.py", "nodes/dora_learned_wd.py", "nodes/text_encoder_extract.py", "nodes/lora_resize.py"]
+python_tests = ["tests/test_layer_parameter_receivers.py"]
 
 [groups.layer_parameter_syntax]
 paths = ["nodes/layer_parameters.py"]
