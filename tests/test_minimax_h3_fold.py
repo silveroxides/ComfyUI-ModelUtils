@@ -90,6 +90,38 @@ def test_fold_h3_discard_patterns(folder_module, tmp_path):
     assert "blocks.0.adaln_proj.linear.weight" in converted
 
 
+def test_fold_h3_keep_mode_whitelists_matching_and_skips_streaming(folder_module, monkeypatch, tmp_path):
+    source = tmp_path / "model_keep.safetensors"
+    output = tmp_path / "model_kept.safetensors"
+
+    original = _make_h3_checkpoint()
+    save_file(original, str(source))
+
+    streamed_keys = []
+    orig_async_stream = folder_module.MemoryEfficientSafeOpen.async_stream
+
+    def spy_async_stream(self, keys, *args, **kwargs):
+        streamed_keys.extend(keys)
+        return orig_async_stream(self, keys, *args, **kwargs)
+
+    monkeypatch.setattr(folder_module.MemoryEfficientSafeOpen, "async_stream", spy_async_stream)
+
+    folder_module.fold_minimax_h3_diffusion_model(
+        str(source),
+        str(output),
+        discard_patterns="blocks.0.attn",
+        keep_mode=True,
+        process_device="cpu",
+    )
+    converted = load_file(str(output))
+
+    assert set(converted) == {"blocks.0.attn.qkv_proj.weight"}
+    assert "blocks.0.attn.qkv_proj.weight" in streamed_keys
+    assert "blocks.0.adaln_proj.linear.weight" not in streamed_keys
+    assert "blocks.1.adaln_proj.linear.weight" not in streamed_keys
+    assert "time_embedder.proj_in.weight" not in streamed_keys
+
+
 def test_fold_h3_exclude_patterns_preserves_unfolded_and_retains_time_embedder(folder_module, tmp_path):
     source = tmp_path / "model_partial.safetensors"
     output = tmp_path / "model_partial_folded.safetensors"
@@ -126,6 +158,9 @@ def test_node_schema_and_execution_contract(folder_module, monkeypatch, tmp_path
     assert "output_filename" in input_ids
     assert "exclude_patterns" in input_ids
     assert "include_mode" in input_ids
+    assert "keep_mode" in input_ids
+    assert input_ids[-1] == "keep_mode"
+    assert schema.inputs[-1].default is False
     assert "discard_patterns" in input_ids
     assert "glob_patterns" in input_ids
 
@@ -210,9 +245,10 @@ def test_unfold_h3_node_schema_and_execution(folder_module, monkeypatch, tmp_pat
     assert input_ids == [
         "model_a", "model_b", "output_filename", "discard_patterns",
         "glob_patterns", "curve_rank", "curve_grid", "process_device",
-        "exclude_patterns", "include_mode",
+        "exclude_patterns", "include_mode", "keep_mode",
     ]
-    assert input_ids[-1] == "include_mode"
+    assert input_ids[-1] == "keep_mode"
+    assert schema.inputs[-1].default is False
 
     for item in schema.inputs:
         assert hasattr(item, "tooltip") and item.tooltip.strip()

@@ -922,6 +922,7 @@ def _cwb_merge_metadata(
         "override_dtype",
         "include_1d_diffs",
         "include_mode",
+        "keep_mode",
         "counterfactual_weight_sweep",
         "embedding_coalesce",
         "target_vector_count",
@@ -936,11 +937,12 @@ def _cwb_merge_metadata(
             metadata["merge_options"][key] = params[key]
     exclude_patterns = params["exclude_patterns"].split()
     discard_patterns = params["discard_patterns"].split()
-    if exclude_patterns or discard_patterns or params.get("include_mode", False):
+    if exclude_patterns or discard_patterns or params.get("include_mode", False) or params.get("keep_mode", False):
         metadata["filters"] = {
             "exclude_patterns": exclude_patterns,
             "include_mode": params.get("include_mode", False),
             "discard_patterns": discard_patterns,
+            "keep_mode": params.get("keep_mode", False),
             "glob_patterns": params["glob_patterns"],
         }
     return json.dumps(metadata, sort_keys=True, separators=(",", ":"))
@@ -2040,6 +2042,7 @@ class ConsensusMergerLogic:
         mismatch_mode = params["mismatch_mode"]
         glob_mode = params["glob_patterns"]
         include_mode = params.get("include_mode", False)
+        keep_mode = params.get("keep_mode", False)
         exclude = _compile_patterns(params["exclude_patterns"], glob_mode=glob_mode)
         discard = _compile_patterns(params["discard_patterns"], glob_mode=glob_mode)
         pbar = comfy.utils.ProgressBar(len(keys))
@@ -2075,7 +2078,8 @@ class ConsensusMergerLogic:
         work_units = []
         for key in keys:
             source_indices = source_indices_for(key)
-            discarded = matches(key, discard)
+            discard_matched = matches(key, discard)
+            discarded = (not discard_matched) if keep_mode else discard_matched
             guarded = any(key in low_bit_sets[i] for i in source_indices)
             if discarded:
                 entries = {}
@@ -2122,7 +2126,8 @@ class ConsensusMergerLogic:
         ) as streamed:
             for key, loaded in tqdm(streamed, total=len(work_units), desc="CWB merging tensors", unit="tensors"):
                     _clear_previous_layer(params)
-                    if matches(key, discard):
+                    discard_matched = matches(key, discard)
+                    if (not discard_matched) if keep_mode else discard_matched:
                         pbar.update(1)
                         continue
                     source_indices = source_indices_for(key)
@@ -2354,6 +2359,7 @@ class ConsensusMergerLogic:
         include_1d = params.get("include_1d_diffs", False)
         glob_mode = params["glob_patterns"]
         include_mode = params.get("include_mode", False)
+        keep_mode = params.get("keep_mode", False)
         exclude = _compile_patterns(params["exclude_patterns"], glob_mode=glob_mode)
         discard = _compile_patterns(params["discard_patterns"], glob_mode=glob_mode)
         written = set()
@@ -2477,10 +2483,11 @@ class ConsensusMergerLogic:
                 if block is not None and keys is not None
             }
             flat_keys = [key for keys in layer_keys.values() for key in keys]
-            discarded = any(
+            discard_matched = any(
                 _matches_any_pattern(key, discard, glob_mode=glob_mode)
                 for key in flat_keys
             )
+            discarded = (not discard_matched) if keep_mode else discard_matched
             guarded = any(
                 keys is not None and has_non_alpha_low_bit(keys, low_bit_sets[index])
                 for index, _, keys in matches
@@ -2490,7 +2497,9 @@ class ConsensusMergerLogic:
             source_index = next(
                 index for index, (_, passthrough) in enumerate(parsed) if key in passthrough
             )
-            entries = {} if key in low_bit_sets[source_index] else {source_index: [key]}
+            discard_matched = _matches_any_pattern(key, discard, glob_mode=glob_mode)
+            discarded = (not discard_matched) if keep_mode else discard_matched
+            entries = {} if discarded or key in low_bit_sets[source_index] else {source_index: [key]}
             work_units.append((("passthrough", key), entries))
 
         output_metadata = (handlers[0].metadata() or {}).copy()
@@ -2519,7 +2528,8 @@ class ConsensusMergerLogic:
                     _clear_previous_layer(params)
                     if key in written:
                         continue
-                    if _matches_any_pattern(key, discard, glob_mode=glob_mode):
+                    discard_matched = _matches_any_pattern(key, discard, glob_mode=glob_mode)
+                    if (not discard_matched) if keep_mode else discard_matched:
                         pbar.update(1)
                         continue
                     source_index = next(
@@ -2555,7 +2565,8 @@ class ConsensusMergerLogic:
                         for key in handlers[index].keys()
                         if key in keys.values() or key.startswith(f"{block}.")
                     ]
-                    if any(_matches_any_pattern(key, discard, glob_mode=glob_mode) for key in layer_keys):
+                    discard_matched = any(_matches_any_pattern(key, discard, glob_mode=glob_mode) for key in layer_keys)
+                    if (not discard_matched) if keep_mode else discard_matched:
                         pbar.update(1)
                         continue
                     guarded = any(
@@ -2949,6 +2960,11 @@ def _common_inputs(
             default=False,
             tooltip="Use Exclude Patterns as a whitelist instead. Only matching layers are merged; nonmatching layers are preserved from the anchor.",
         ),
+        io.Boolean.Input(
+            "keep_mode",
+            default=False,
+            tooltip="Invert Discard Patterns into a whitelist: only keep matching layers, and omit nonmatching layers without loading them.",
+        ),
     ])
     return inputs
 
@@ -3007,6 +3023,7 @@ class _CWBMergerNode(io.ComfyNode):
             cls.DEFAULT_PRESET,
         )
         if cls.LORA_MODE:
+            keep_mode = inputs.pop()
             include_mode = inputs.pop()
             inputs.append(io.Boolean.Input(
                 "include_1d_diffs",
@@ -3014,6 +3031,7 @@ class _CWBMergerNode(io.ComfyNode):
                 tooltip="CWB-merge 1D direct diffs as FP32. Disabled preserves Model A.",
             ))
             inputs.append(include_mode)
+            inputs.append(keep_mode)
         return io.Schema(
             node_id=cls.NODE_ID,
             display_name=cls.DISPLAY_NAME,
@@ -3143,6 +3161,7 @@ class CWBLoRAMultiMerger(io.ComfyNode):
                 io.Boolean.Input("include_1d_diffs", default=False, tooltip="CWB-merge 1D direct differences as FP32 instead of preserving the anchor."),
                 io.Boolean.Input("counterfactual_weight_sweep", default=False, tooltip="Evaluate alpha, beta, similarity-threshold, DSC, and comfort-bandpass weight combinations from each already-computed consensus similarity vector and append them to the report without additional model loads or saved outputs."),
                 io.Boolean.Input("include_mode", default=False, tooltip="Use Exclude Patterns as a whitelist instead. Only matching layers are merged; nonmatching layers are preserved from the anchor."),
+                io.Boolean.Input("keep_mode", default=False, tooltip="Invert Discard Patterns into a whitelist: only keep matching layers, and omit nonmatching layers without loading them."),
             ],
             outputs=[
                 io.AnyType.Output(display_name="output_filename"),

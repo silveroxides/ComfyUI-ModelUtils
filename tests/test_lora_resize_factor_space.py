@@ -137,6 +137,46 @@ def test_resize_include_mode_empty_patterns_preserves_all_tensors(monkeypatch, t
     assert torch.equal(actual["standalone"], tensors["standalone"])
 
 
+@pytest.mark.parametrize("glob", [False, True])
+def test_resize_keep_mode_only_keeps_matching_discard_layers(monkeypatch, tmp_path, resize, glob):
+    source = tmp_path / "keep_filters.safetensors"
+    tensors = {}
+    for name in ("keep", "drop"):
+        tensors[f"diffusion_model.{name}.lora_A.weight"] = torch.eye(3, dtype=torch.float16)
+        tensors[f"diffusion_model.{name}.lora_B.weight"] = torch.eye(3, dtype=torch.float16)
+        tensors[f"diffusion_model.{name}.alpha"] = torch.tensor(1.5)
+    tensors["standalone.keep"] = torch.ones(1)
+    tensors["standalone.drop"] = torch.ones(1)
+    _write_uel(source, tensors)
+    monkeypatch.setattr(resize.folder_paths, "models_dir", str(tmp_path))
+    monkeypatch.setattr(resize, "prepare_for_large_operation", lambda *args: None)
+    monkeypatch.setattr(resize, "cleanup_after_operation", lambda: None)
+    original_async = MemoryEfficientSafeOpen.async_stream
+    streamed = []
+
+    def track(self, keys, **kwargs):
+        streamed.extend(keys)
+        yield from original_async(self, keys, **kwargs)
+
+    monkeypatch.setattr(MemoryEfficientSafeOpen, "async_stream", track)
+    output = resize.resize_lora_file(
+        str(source), 1, None, None, "cpu", torch.bfloat16, "kept", verbose=False,
+        discard_patterns="*.keep.*\nstandalone.keep" if glob else r"\.keep\." + "\n^standalone\\.keep$",
+        glob_patterns=glob,
+        keep_mode=True,
+    )
+    assert not any(".drop." in key or key == "standalone.drop" for key in streamed)
+    actual = _read_uel(output, original_async)
+    assert set(actual) == {
+        "diffusion_model.keep.lora_A.weight",
+        "diffusion_model.keep.lora_B.weight",
+        "diffusion_model.keep.alpha",
+        "standalone.keep",
+    }
+    assert actual["diffusion_model.keep.lora_A.weight"].shape[0] == 1
+    assert torch.equal(actual["standalone.keep"], tensors["standalone.keep"])
+
+
 @pytest.mark.parametrize("node_name,extra", [
     ("LoRAResizeFixed", {"new_rank": 1}),
     ("LoRAResizeRatio", {"max_rank": 1, "ratio": 2.0}),
@@ -150,18 +190,20 @@ def test_all_resize_nodes_forward_filters(monkeypatch, tmp_path, resize, node_na
     assert controls["discard_patterns"].default == ""
     assert controls["glob_patterns"].default is False
     assert controls["include_mode"].default is False
-    assert [item.id for item in node.define_schema().inputs if item.id != "layer_parameters"][-1] == "include_mode"
+    assert controls["keep_mode"].default is False
+    assert [item.id for item in node.define_schema().inputs if item.id != "layer_parameters"][-2:] == ["include_mode", "keep_mode"]
     calls = []
     monkeypatch.setattr(resize.folder_paths, "models_dir", str(tmp_path))
     monkeypatch.setattr(resize.folder_paths, "get_full_path_or_raise", lambda *args: "input")
     monkeypatch.setattr(resize, "resize_lora_file", lambda *args, **kwargs: calls.append(kwargs))
     node.execute(lora_name="input", output_filename="out", save_dtype="fp16", device="cpu",
                  force_clear_cache=False, exclude_patterns="keep*", discard_patterns="drop*",
-                 glob_patterns=True, include_mode=True, **extra)
+                 glob_patterns=True, include_mode=True, keep_mode=True, **extra)
     assert calls[0]["exclude_patterns"] == "keep*"
     assert calls[0]["discard_patterns"] == "drop*"
     assert calls[0]["glob_patterns"] is True
     assert calls[0]["include_mode"] is True
+    assert calls[0]["keep_mode"] is True
 
 
 def test_resize_invalid_filter_fails_before_writer(monkeypatch, tmp_path, resize):

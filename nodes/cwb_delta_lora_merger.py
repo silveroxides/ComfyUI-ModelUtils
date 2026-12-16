@@ -203,6 +203,7 @@ def _build_layer_units(
     discard_patterns,
     glob_patterns,
     include_mode=False,
+    keep_mode=False,
 ):
     units = []
     stream_keys = [[] for _ in handlers]
@@ -211,7 +212,9 @@ def _build_layer_units(
         if not any(index == 0 for index, _ in mapped):
             continue
         output_key = canonical_lora_key(core, "diff")
-        if _matches_pattern(output_key, discard_patterns, glob_patterns):
+        discard_matched = _matches_pattern(output_key, discard_patterns, glob_patterns)
+        should_discard = (not discard_matched) if keep_mode else discard_matched
+        if should_discard:
             rejected += 1
             continue
         matched = _matches_pattern(output_key, exclude_patterns, glob_patterns)
@@ -417,6 +420,7 @@ class DeltaCWBLoRAMergerLogic:
         glob_patterns,
         force_clear_cache,
         include_mode=False,
+        keep_mode=False,
     ):
         prepare_for_large_operation(
             sum(estimate_model_size(path) for path in lora_paths) * 2.5,
@@ -443,6 +447,7 @@ class DeltaCWBLoRAMergerLogic:
                 compiled_discards,
                 glob_patterns,
                 include_mode,
+                keep_mode,
             )
             report.rejected_unsupported_layers = rejected
             cursors = [
@@ -552,6 +557,7 @@ class DeltaCWBLoRAMergerLogic:
             kwargs["glob_patterns"],
             kwargs["force_clear_cache"],
             kwargs.get("include_mode", False),
+            kwargs.get("keep_mode", False),
         )
         return io.NodeOutput(filename, report)
 
@@ -647,6 +653,11 @@ def _fixed_inputs(count, default_filename):
             "include_mode",
             default=False,
             tooltip="Use Exclude Patterns as a whitelist instead. Only matching layers are merged; nonmatching layers are preserved from LoRA 1.",
+        ),
+        io.Boolean.Input(
+            "keep_mode",
+            default=False,
+            tooltip="Invert Discard Patterns into a whitelist: only keep matching layers, and omit nonmatching layers without loading them.",
         ),
     ])
     return inputs

@@ -380,7 +380,7 @@ def test_exact_node_schema_contract(delta_cwb):
         "lora_1", "lora_2", "cwb_preset", "cwb_config", "mismatch_mode",
         "output_filename", "save_dtype", "output_representation", "output_rank",
         "process_device", "exclude_patterns",
-        "discard_patterns", "glob_patterns", "force_clear_cache", "include_mode",
+        "discard_patterns", "glob_patterns", "force_clear_cache", "include_mode", "keep_mode",
     ]
     multi_ids = [value.id for value in schemas[2].inputs]
     assert multi_ids[:9] == ["lora_count", *[f"lora_{index}" for index in range(1, 9)]]
@@ -390,6 +390,7 @@ def test_exact_node_schema_contract(delta_cwb):
     assert schemas[0].inputs[7].default == "full_difference"
     assert schemas[0].inputs[8].default == 384
     assert schemas[0].inputs[9].default == "cuda"
+    assert schemas[0].inputs[-3].default is False
     assert schemas[0].inputs[-2].default is False
     assert schemas[0].inputs[-1].default is False
     assert "agreement" in schemas[0].inputs[2].tooltip

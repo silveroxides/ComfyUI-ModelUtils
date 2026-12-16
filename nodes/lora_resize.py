@@ -664,13 +664,14 @@ def _resize_filter_inputs():
         io.String.Input("discard_patterns", default="", multiline=True, tooltip="One pattern per line. Remove the whole matching layer, including factors and alpha. Discard takes precedence over exclude."),
         io.Boolean.Input("glob_patterns", default=False, tooltip="Use shell-style glob patterns instead of regular expressions for exclude and discard filters."),
         io.Boolean.Input("include_mode", default=False, tooltip="Treat exclude patterns as an include list. Matching layers are resized; nonmatching layers are preserved unchanged. Discard patterns still remove matching layers."),
+        io.Boolean.Input("keep_mode", default=False, tooltip="Invert Discard Patterns into a whitelist: only keep matching layers, and omit nonmatching layers without loading them."),
     ]
 
 
 def _build_resize_work_units(
     handler, pairs, passthrough_keys, low_bit_keys,
     exclude_patterns="", discard_patterns="", glob_patterns=False,
-    include_mode=False, layer_parameters=None,
+    include_mode=False, keep_mode=False, layer_parameters=None,
 ):
     """Plan raw-copy and streamed work without loading tensor payloads."""
     raw_units = []
@@ -705,7 +706,9 @@ def _build_resize_work_units(
         group_entries = entries + related_passthrough
         names = [block_name, canonical_lora_block_name(block_name)]
         names.extend(name for _, key, output_key in group_entries for name in (key, output_key))
-        if matches(discards, names):
+        discard_matched = matches(discards, names)
+        should_discard = (not discard_matched) if keep_mode else discard_matched
+        if should_discard:
             claimed.update(key for _, key, _ in group_entries)
             continue
         matched = matches(excludes, names)
@@ -743,7 +746,9 @@ def _build_resize_work_units(
     for key in passthrough_keys:
         if key in claimed:
             continue
-        if matches(discards, [key]):
+        discard_matched = matches(discards, [key])
+        should_discard = (not discard_matched) if keep_mode else discard_matched
+        if should_discard:
             continue
         entry = (None, key, key)
         matched = matches(excludes, [key])
@@ -955,6 +960,7 @@ def modify_lora_alpha_file(
     discard_patterns: str = "",
     glob_patterns: bool = False,
     include_mode: bool = False,
+    keep_mode: bool = False,
     verbose: bool = True,
 ) -> str:
     """Create or modify LoRA alpha scalars while preserving factor weights byte-exact."""
@@ -1021,7 +1027,9 @@ def modify_lora_alpha_file(
                 if k in output_keys:
                     names.append(output_keys[k])
 
-            if _matches_alpha_patterns(discards, names):
+            discard_matched = _matches_alpha_patterns(discards, names)
+            should_discard = (not discard_matched) if keep_mode else discard_matched
+            if should_discard:
                 discarded_keys.update(group_keys)
                 continue
 
@@ -1067,7 +1075,9 @@ def modify_lora_alpha_file(
         for key in passthrough_keys:
             if key in claimed_passthrough:
                 continue
-            if _matches_alpha_patterns(discards, [key]):
+            discard_matched = _matches_alpha_patterns(discards, [key])
+            should_discard = (not discard_matched) if keep_mode else discard_matched
+            if should_discard:
                 discarded_keys.add(key)
 
         if not stream_units and not synthesized_units:
@@ -1163,6 +1173,7 @@ def denormalize_lora_alpha_file(
     discard_patterns: str = "",
     glob_patterns: bool = False,
     include_mode: bool = False,
+    keep_mode: bool = False,
     verbose: bool = True,
 ) -> str:
     """Set target LoRA alpha tensors and counter-scale up factors to preserve effective delta."""
@@ -1237,7 +1248,9 @@ def denormalize_lora_alpha_file(
                 if k in output_keys:
                     names.append(output_keys[k])
 
-            if _matches_alpha_patterns(discards, names):
+            discard_matched = _matches_alpha_patterns(discards, names)
+            should_discard = (not discard_matched) if keep_mode else discard_matched
+            if should_discard:
                 discarded_keys.update(group_keys)
                 continue
 
@@ -1282,7 +1295,9 @@ def denormalize_lora_alpha_file(
         for key in passthrough_keys:
             if key in claimed_passthrough:
                 continue
-            if _matches_alpha_patterns(discards, [key]):
+            discard_matched = _matches_alpha_patterns(discards, [key])
+            should_discard = (not discard_matched) if keep_mode else discard_matched
+            if should_discard:
                 discarded_keys.add(key)
 
         if not work_units:
@@ -1391,6 +1406,7 @@ def resize_lora_file(
     discard_patterns: str = "",
     glob_patterns: bool = False,
     include_mode: bool = False,
+    keep_mode: bool = False,
     layer_parameters=None,
 ) -> str:
     """Resize a LoRA through one bounded UEL stream and factor-space SVD."""
@@ -1444,7 +1460,7 @@ def resize_lora_file(
             _build_resize_work_units(
                 handler, pairs, passthrough_keys, low_bit_keys,
                 exclude_patterns, discard_patterns, glob_patterns, include_mode,
-                resolved_layer_parameters,
+                keep_mode, resolved_layer_parameters,
             )
         )
         rank_text = _rank_summary(rank_counts)
@@ -1808,6 +1824,7 @@ class LoRAModifyAlpha(io.ComfyNode):
         discard_patterns="",
         glob_patterns=False,
         include_mode=False,
+        keep_mode=False,
     ) -> io.NodeOutput:
         lora_path = folder_paths.get_full_path_or_raise("loras", lora_name)
         reference_path = None
@@ -1825,6 +1842,7 @@ class LoRAModifyAlpha(io.ComfyNode):
             discard_patterns=discard_patterns,
             glob_patterns=glob_patterns,
             include_mode=include_mode,
+            keep_mode=keep_mode,
         )
         _, output_name = canonical_model_artifact_path("loras", output_filename)
         return io.NodeOutput(output_name)
@@ -1889,6 +1907,7 @@ class LoRADenormalizeAlpha(io.ComfyNode):
         discard_patterns="",
         glob_patterns=False,
         include_mode=False,
+        keep_mode=False,
     ) -> io.NodeOutput:
         lora_path = folder_paths.get_full_path_or_raise("loras", lora_name)
         reference_path = None
@@ -1906,6 +1925,7 @@ class LoRADenormalizeAlpha(io.ComfyNode):
             discard_patterns=discard_patterns,
             glob_patterns=glob_patterns,
             include_mode=include_mode,
+            keep_mode=keep_mode,
         )
         _, output_name = canonical_model_artifact_path("loras", output_filename)
         return io.NodeOutput(output_name)
@@ -1937,7 +1957,7 @@ class LoRAResizeFixed(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, lora_name, new_rank, output_filename, save_dtype, device, force_clear_cache, exclude_patterns="", discard_patterns="", glob_patterns=False, include_mode=False, layer_parameters=None) -> io.NodeOutput:
+    def execute(cls, lora_name, new_rank, output_filename, save_dtype, device, force_clear_cache, exclude_patterns="", discard_patterns="", glob_patterns=False, include_mode=False, keep_mode=False, layer_parameters=None) -> io.NodeOutput:
         lora_path = folder_paths.get_full_path_or_raise("loras", lora_name)
         dtype = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}[save_dtype]
 
@@ -1948,6 +1968,7 @@ class LoRAResizeFixed(io.ComfyNode):
             discard_patterns=discard_patterns,
             glob_patterns=glob_patterns,
             include_mode=include_mode,
+            keep_mode=keep_mode,
             layer_parameters=layer_parameters,
         )
         _, output_name = canonical_model_artifact_path("loras", output_filename)
@@ -1983,7 +2004,7 @@ class LoRAResizeRatio(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, lora_name, max_rank, ratio, output_filename, save_dtype, device, force_clear_cache, exclude_patterns="", discard_patterns="", glob_patterns=False, include_mode=False, layer_parameters=None) -> io.NodeOutput:
+    def execute(cls, lora_name, max_rank, ratio, output_filename, save_dtype, device, force_clear_cache, exclude_patterns="", discard_patterns="", glob_patterns=False, include_mode=False, keep_mode=False, layer_parameters=None) -> io.NodeOutput:
         lora_path = folder_paths.get_full_path_or_raise("loras", lora_name)
         dtype = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}[save_dtype]
 
@@ -1994,6 +2015,7 @@ class LoRAResizeRatio(io.ComfyNode):
             discard_patterns=discard_patterns,
             glob_patterns=glob_patterns,
             include_mode=include_mode,
+            keep_mode=keep_mode,
             layer_parameters=layer_parameters,
         )
         _, output_name = canonical_model_artifact_path("loras", output_filename)
@@ -2031,7 +2053,7 @@ class LoRAResizeFrobenius(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, lora_name, max_rank, min_rank, target, output_filename, save_dtype, device, force_clear_cache, exclude_patterns="", discard_patterns="", glob_patterns=False, include_mode=False, layer_parameters=None) -> io.NodeOutput:
+    def execute(cls, lora_name, max_rank, min_rank, target, output_filename, save_dtype, device, force_clear_cache, exclude_patterns="", discard_patterns="", glob_patterns=False, include_mode=False, keep_mode=False, layer_parameters=None) -> io.NodeOutput:
         lora_path = folder_paths.get_full_path_or_raise("loras", lora_name)
         dtype = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}[save_dtype]
 
@@ -2042,6 +2064,7 @@ class LoRAResizeFrobenius(io.ComfyNode):
             discard_patterns=discard_patterns,
             glob_patterns=glob_patterns,
             include_mode=include_mode,
+            keep_mode=keep_mode,
             min_rank=min_rank,
             layer_parameters=layer_parameters,
         )
@@ -2078,7 +2101,7 @@ class LoRAResizeCumulative(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, lora_name, max_rank, target, output_filename, save_dtype, device, force_clear_cache, exclude_patterns="", discard_patterns="", glob_patterns=False, include_mode=False, layer_parameters=None) -> io.NodeOutput:
+    def execute(cls, lora_name, max_rank, target, output_filename, save_dtype, device, force_clear_cache, exclude_patterns="", discard_patterns="", glob_patterns=False, include_mode=False, keep_mode=False, layer_parameters=None) -> io.NodeOutput:
         lora_path = folder_paths.get_full_path_or_raise("loras", lora_name)
         dtype = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}[save_dtype]
 
@@ -2089,6 +2112,7 @@ class LoRAResizeCumulative(io.ComfyNode):
             discard_patterns=discard_patterns,
             glob_patterns=glob_patterns,
             include_mode=include_mode,
+            keep_mode=keep_mode,
             layer_parameters=layer_parameters,
         )
         _, output_name = canonical_model_artifact_path("loras", output_filename)

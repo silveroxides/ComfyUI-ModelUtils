@@ -99,9 +99,17 @@ def test_layer_filter_schemas_append_disabled_include_toggle(module_name):
         if not {"exclude_patterns", "skip_patterns"}.intersection(ids):
             continue
         assert ids.count("include_mode") == 1, schema.node_id
-        assert ids[-1] == "include_mode", schema.node_id
-        assert isinstance(previous_inputs[-1], io.Boolean.Input), schema.node_id
-        assert previous_inputs[-1].default is False, schema.node_id
+        if "discard_patterns" in ids:
+            assert ids[-2:] == ["include_mode", "keep_mode"], schema.node_id
+            assert ids.count("keep_mode") == 1, schema.node_id
+            assert isinstance(previous_inputs[-2], io.Boolean.Input), schema.node_id
+            assert previous_inputs[-2].default is False, schema.node_id
+            assert isinstance(previous_inputs[-1], io.Boolean.Input), schema.node_id
+            assert previous_inputs[-1].default is False, schema.node_id
+        else:
+            assert ids[-1] == "include_mode", schema.node_id
+            assert isinstance(previous_inputs[-1], io.Boolean.Input), schema.node_id
+            assert previous_inputs[-1].default is False, schema.node_id
         checked.append(schema.node_id)
     assert checked, f"No filter nodes checked in {module_name}"
 

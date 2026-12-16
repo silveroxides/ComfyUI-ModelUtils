@@ -653,11 +653,13 @@ def test_all_cwb_schemas_and_compact_control_contract(cwb):
         if node is cwb.CWBLoRAMultiMerger:
             assert ids[:4] == ["execution_mode", "lora_count", "lora_1", "lora_2"]
             assert schema.inputs[1].default == "2"
-            assert ids[-3:] == [
+            assert ids[-4:] == [
                 "include_1d_diffs",
                 "counterfactual_weight_sweep",
                 "include_mode",
+                "keep_mode",
             ]
+            assert schema.inputs[-1].default is False
             continue
         if node in (
             cwb.CWBEmbeddingSelfCoalesce,
@@ -674,10 +676,11 @@ def test_all_cwb_schemas_and_compact_control_contract(cwb):
         if node.INPUT_COUNT == 3:
             assert ids[3] == "model_c"
         if node.LORA_MODE:
-            assert schema.inputs[-2].id == "include_1d_diffs"
+            assert schema.inputs[-3].id == "include_1d_diffs"
         else:
             assert "include_1d_diffs" not in ids
-        assert schema.inputs[-1].id == "include_mode"
+        assert schema.inputs[-2].id == "include_mode"
+        assert schema.inputs[-1].id == "keep_mode"
         assert schema.inputs[-1].default is False
 
 
@@ -1511,6 +1514,35 @@ def test_secondary_only_filters_and_low_bit_preservation(monkeypatch, tmp_path, 
     torch.testing.assert_close(
         tensors["secondary.keep"], torch.tensor([4, 5], dtype=torch.uint8)
     )
+
+
+def test_cwb_keep_mode_whitelists_and_skips_streaming(monkeypatch, tmp_path, cwb):
+    a = tmp_path / "keep_a.safetensors"
+    b = tmp_path / "keep_b.safetensors"
+    save_file({"layer.keep": torch.tensor([1.0, 2.0]), "layer.drop": torch.tensor([3.0, 4.0])}, str(a))
+    save_file({"layer.keep": torch.tensor([5.0, 6.0]), "layer.drop": torch.tensor([7.0, 8.0])}, str(b))
+    _patch_io(monkeypatch, cwb, tmp_path, {"a": str(a), "b": str(b)})
+
+    streamed_keys = []
+    orig_stream_work_units = cwb.stream_work_units
+
+    def spy_stream_work_units(loaders, work_units, *args, **kwargs):
+        for _, source_map in work_units:
+            for keys in source_map.values():
+                streamed_keys.extend(keys)
+        return orig_stream_work_units(loaders, work_units, *args, **kwargs)
+
+    monkeypatch.setattr(cwb, "stream_work_units", spy_stream_work_units)
+
+    result = cwb.ConsensusMergerLogic.execute(
+        ["a", "b"],
+        "diffusion_models",
+        _params("keep_mode_test", discard_patterns=r"layer\.keep", keep_mode=True),
+    )
+    tensors = load_file(str(_result_path(tmp_path, "diffusion_models", result)))
+    assert list(tensors) == ["layer.keep"]
+    assert "layer.keep" in streamed_keys
+    assert "layer.drop" not in streamed_keys
 
 
 def test_lora_cross_format_companion_group_preserves_model_a_canonically(

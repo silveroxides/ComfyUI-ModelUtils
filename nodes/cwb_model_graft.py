@@ -496,6 +496,11 @@ class CWBModelGraft(io.ComfyNode):
                     default=False,
                     tooltip="Use Exclude Patterns as a whitelist instead. Only matching layers are eligible for grafting; nonmatching layers are preserved from Model A.",
                 ),
+                io.Boolean.Input(
+                    "keep_mode",
+                    default=False,
+                    tooltip="Invert Discard Patterns into a whitelist: only keep matching layers, and omit nonmatching layers without loading them.",
+                ),
             ],
             outputs=[
                 io.AnyType.Output(display_name="output_filename"),
@@ -551,6 +556,7 @@ class CWBModelGraft(io.ComfyNode):
         ffn_subpart = params.get("ffn_subpart", "all")
         glob_mode = bool(params.get("glob_patterns", False))
         include_mode = bool(params.get("include_mode", False))
+        keep_mode = bool(params.get("keep_mode", False))
         exclude = _compile_patterns(params.get("exclude_patterns", ""), glob_mode=glob_mode)
         discard = _compile_patterns(params.get("discard_patterns", ""), glob_mode=glob_mode)
         requested_dtype = _requested_dtype(params["save_dtype"])
@@ -593,8 +599,12 @@ class CWBModelGraft(io.ComfyNode):
                     for alias in aliases
                 )
 
+            def should_discard(key: str) -> bool:
+                matched = matches_filter(key, discard)
+                return (not matched) if keep_mode else matched
+
             def should_graft_key(key: str) -> tuple[bool, str | None, tuple[str, list[str], int | None] | None]:
-                if matches_filter(key, discard):
+                if should_discard(key):
                     return (False, None, None)
                 has_filter_rules = bool(exclude)
                 matched_filter = matches_filter(key, exclude)
@@ -626,7 +636,7 @@ class CWBModelGraft(io.ComfyNode):
             work_units = []
             graft_plans: dict[str, tuple[str, tuple[str, list[str], int | None]]] = {}
             for key in base_keys:
-                if matches_filter(key, discard):
+                if should_discard(key):
                     work_units.append((key, {}))
                     continue
                 graft_ok, op_type, donor_plan = should_graft_key(key)
@@ -715,7 +725,7 @@ class CWBModelGraft(io.ComfyNode):
             ) as streamed:
                 for key, loaded in tqdm(streamed, total=len(work_units), desc="CWB grafting tensors", unit="tensors"):
                     _clear_previous_layer(params)
-                    if matches_filter(key, discard):
+                    if should_discard(key):
                         pbar.update(1)
                         continue
                     if key not in graft_plans:

@@ -578,10 +578,17 @@ def test_include_1d_switches_are_appended_and_default_off(modules, generic_modul
     ]
 
     for node_class in node_classes:
-        final_input = [item for item in node_class.define_schema().inputs if item.id != "layer_parameters"][-1]
-        expected = "include_mode" if node_class in {
-            generic.LoRATwoMerger, generic.LoRAThreeMerger, resize.LoRAMergeToModel
-        } else "include_1d_diffs"
+        inputs = [item for item in node_class.define_schema().inputs if item.id != "layer_parameters"]
+        final_input = inputs[-1]
+        if node_class in {generic.LoRATwoMerger, generic.LoRAThreeMerger, resize.LoRAMergeToModel}:
+            if any(item.id == "discard_patterns" for item in inputs):
+                assert [item.id for item in inputs[-2:]] == ["include_mode", "keep_mode"]
+                assert inputs[-2].default is False
+                expected = "keep_mode"
+            else:
+                expected = "include_mode"
+        else:
+            expected = "include_1d_diffs"
         assert final_input.id == expected
         assert final_input.default is False
 

@@ -168,6 +168,7 @@ class MergerLogic:
         # Compile filter patterns
         glob_mode = recipe_params.get('glob_patterns', False)
         include_mode = recipe_params.get('include_mode', False)
+        keep_mode = recipe_params.get('keep_mode', False)
         exclude_patterns = _compile_patterns(recipe_params.get('exclude_patterns', ''), glob_mode=glob_mode)
         discard_patterns = _compile_patterns(recipe_params.get('discard_patterns', ''), glob_mode=glob_mode)
 
@@ -273,7 +274,8 @@ class MergerLogic:
             preserve_low_bit = any(
                 key in low_bit_keys for low_bit_keys in low_bit_keys_by_name.values()
             )
-            discarded = _matches_any_pattern(key, discard_patterns, glob_mode=glob_mode)
+            matched_discard = _matches_any_pattern(key, discard_patterns, glob_mode=glob_mode)
+            discarded = (not matched_discard) if keep_mode else matched_discard
             entries = {}
             if key in alpha_keys:
                 discarded = True
@@ -330,7 +332,8 @@ class MergerLogic:
                     pbar.update(1)
                     continue
                 # Check discard patterns first - skip entirely
-                if _matches_any_pattern(key, discard_patterns, glob_mode=glob_mode):
+                matched_discard = _matches_any_pattern(key, discard_patterns, glob_mode=glob_mode)
+                if (not matched_discard) if keep_mode else matched_discard:
                     discarded_keys += 1
                     pbar.update(1)
                     continue
@@ -614,6 +617,7 @@ class CheckpointTwoMerger(io.ComfyNode):
                 io.Boolean.Input("force_clear_cache", default=False, tooltip="Clear CUDA cache after each layer"),
                 io.Boolean.Input("override_dtype", default=False, tooltip="Force the entire model to be saved as the selected save_dtype. If False (default), higher precision dtypes are preserved."),
                 io.Boolean.Input("include_mode", default=False, tooltip="Use Exclude Patterns as a whitelist instead. Only matching tensors are merged; nonmatching tensors are preserved from Model A."),
+                io.Boolean.Input("keep_mode", default=False, tooltip="Invert Discard Patterns into a whitelist: only keep matching layers, and omit nonmatching layers without loading them."),
                 parameter_input("merge"),
             ],
             outputs=[
@@ -627,7 +631,7 @@ class CheckpointTwoMerger(io.ComfyNode):
                 calc_mode: str, mismatch_mode: str, alignment_mode: str, alpha: float, beta: float,
                 gamma: float, delta: float, epsilon: float, zeta: float, seed: int, output_filename: str, save_dtype: str,
                 process_device: str, exclude_patterns: str, discard_patterns: str,
-                glob_patterns: bool, lazy_load: bool, force_clear_cache: bool, override_dtype: bool, include_mode: bool = False, layer_parameters=None) -> io.NodeOutput:
+                glob_patterns: bool, lazy_load: bool, force_clear_cache: bool, override_dtype: bool, include_mode: bool = False, keep_mode: bool = False, layer_parameters=None) -> io.NodeOutput:
         doc = load_documentation_from_file('merger_2_model_modes.md')
         if execution_mode == "DOCUMENTATION ONLY":
             return io.NodeOutput("Documentation mode active. No merge performed.", doc)
@@ -641,6 +645,7 @@ class CheckpointTwoMerger(io.ComfyNode):
             "exclude_patterns": exclude_patterns, "discard_patterns": discard_patterns,
             "glob_patterns": glob_patterns,
             "include_mode": include_mode,
+            "keep_mode": keep_mode,
             "layer_parameters": layer_parameters,
             "lazy_load": lazy_load, "force_clear_cache": force_clear_cache,
         }
@@ -684,6 +689,7 @@ class ModelTwoMerger(io.ComfyNode):
                 io.Boolean.Input("force_clear_cache", default=False, tooltip="Clear CUDA cache after each layer"),
                 io.Boolean.Input("override_dtype", default=False, tooltip="Force the entire model to be saved as the selected save_dtype. If False (default), higher precision dtypes are preserved."),
                 io.Boolean.Input("include_mode", default=False, tooltip="Use Exclude Patterns as a whitelist instead. Only matching tensors are merged; nonmatching tensors are preserved from Model A."),
+                io.Boolean.Input("keep_mode", default=False, tooltip="Invert Discard Patterns into a whitelist: only keep matching layers, and omit nonmatching layers without loading them."),
                 parameter_input("merge"),
             ],
             outputs=[
@@ -697,7 +703,7 @@ class ModelTwoMerger(io.ComfyNode):
                 calc_mode: str, mismatch_mode: str, alignment_mode: str, alpha: float, beta: float,
                 gamma: float, delta: float, epsilon: float, zeta: float, seed: int, output_filename: str, save_dtype: str,
                 process_device: str, exclude_patterns: str, discard_patterns: str,
-                glob_patterns: bool, lazy_load: bool, force_clear_cache: bool, override_dtype: bool, include_mode: bool = False, layer_parameters=None) -> io.NodeOutput:
+                glob_patterns: bool, lazy_load: bool, force_clear_cache: bool, override_dtype: bool, include_mode: bool = False, keep_mode: bool = False, layer_parameters=None) -> io.NodeOutput:
         doc = load_documentation_from_file('merger_2_model_modes.md')
         if execution_mode == "DOCUMENTATION ONLY":
             return io.NodeOutput("Documentation mode active. No merge performed.", doc)
@@ -711,6 +717,7 @@ class ModelTwoMerger(io.ComfyNode):
             "exclude_patterns": exclude_patterns, "discard_patterns": discard_patterns,
             "glob_patterns": glob_patterns,
             "include_mode": include_mode,
+            "keep_mode": keep_mode,
             "layer_parameters": layer_parameters,
             "lazy_load": lazy_load, "force_clear_cache": force_clear_cache,
         }
@@ -754,6 +761,7 @@ class TextEncoderTwoMerger(io.ComfyNode):
                 io.Boolean.Input("force_clear_cache", default=False, tooltip="Clear CUDA cache after each layer"),
                 io.Boolean.Input("override_dtype", default=False, tooltip="Force the entire model to be saved as the selected save_dtype. If False (default), higher precision dtypes are preserved."),
                 io.Boolean.Input("include_mode", default=False, tooltip="Use Exclude Patterns as a whitelist instead. Only matching tensors are merged; nonmatching tensors are preserved from Model A."),
+                io.Boolean.Input("keep_mode", default=False, tooltip="Invert Discard Patterns into a whitelist: only keep matching layers, and omit nonmatching layers without loading them."),
                 parameter_input("merge"),
             ],
             outputs=[
@@ -767,7 +775,7 @@ class TextEncoderTwoMerger(io.ComfyNode):
                 calc_mode: str, mismatch_mode: str, alignment_mode: str, alpha: float, beta: float,
                 gamma: float, delta: float, epsilon: float, zeta: float, seed: int, output_filename: str, save_dtype: str,
                 process_device: str, exclude_patterns: str, discard_patterns: str,
-                glob_patterns: bool, lazy_load: bool, force_clear_cache: bool, override_dtype: bool, include_mode: bool = False, layer_parameters=None) -> io.NodeOutput:
+                glob_patterns: bool, lazy_load: bool, force_clear_cache: bool, override_dtype: bool, include_mode: bool = False, keep_mode: bool = False, layer_parameters=None) -> io.NodeOutput:
         doc = load_documentation_from_file('merger_2_model_modes.md')
         if execution_mode == "DOCUMENTATION ONLY":
             return io.NodeOutput("Documentation mode active. No merge performed.", doc)
@@ -781,6 +789,7 @@ class TextEncoderTwoMerger(io.ComfyNode):
             "exclude_patterns": exclude_patterns, "discard_patterns": discard_patterns,
             "glob_patterns": glob_patterns,
             "include_mode": include_mode,
+            "keep_mode": keep_mode,
             "layer_parameters": layer_parameters,
             "lazy_load": lazy_load, "force_clear_cache": force_clear_cache,
         }
@@ -826,6 +835,7 @@ class LoRATwoMerger(io.ComfyNode):
                 io.Boolean.Input("include_1d_diffs", default=False,
                                  tooltip="Merge 1D tensors. When disabled, preserve Model A's 1D tensors unchanged."),
                 io.Boolean.Input("include_mode", default=False, tooltip="Use Exclude Patterns as a whitelist instead. Only matching tensors are merged; nonmatching tensors are preserved from Model A."),
+                io.Boolean.Input("keep_mode", default=False, tooltip="Invert Discard Patterns into a whitelist: only keep matching layers, and omit nonmatching layers without loading them."),
                 parameter_input("merge"),
             ],
             outputs=[
@@ -840,7 +850,7 @@ class LoRATwoMerger(io.ComfyNode):
                 gamma: float, delta: float, epsilon: float, zeta: float, seed: int, output_filename: str, save_dtype: str,
                 process_device: str, exclude_patterns: str, discard_patterns: str,
                 glob_patterns: bool, lazy_load: bool, force_clear_cache: bool, override_dtype: bool,
-                include_1d_diffs: bool, include_mode: bool = False, layer_parameters=None) -> io.NodeOutput:
+                include_1d_diffs: bool, include_mode: bool = False, keep_mode: bool = False, layer_parameters=None) -> io.NodeOutput:
         doc = load_documentation_from_file('merger_2_model_modes.md')
         if execution_mode == "DOCUMENTATION ONLY":
             return io.NodeOutput("Documentation mode active. No merge performed.", doc)
@@ -854,6 +864,7 @@ class LoRATwoMerger(io.ComfyNode):
             "exclude_patterns": exclude_patterns, "discard_patterns": discard_patterns,
             "glob_patterns": glob_patterns,
             "include_mode": include_mode,
+            "keep_mode": keep_mode,
             "layer_parameters": layer_parameters,
             "lazy_load": lazy_load, "force_clear_cache": force_clear_cache,
             "include_1d_diffs": include_1d_diffs,
@@ -898,6 +909,7 @@ class EmbeddingTwoMerger(io.ComfyNode):
                 io.Boolean.Input("force_clear_cache", default=False, tooltip="Clear CUDA cache after each layer"),
                 io.Boolean.Input("override_dtype", default=False, tooltip="Force the entire model to be saved as the selected save_dtype. If False (default), higher precision dtypes are preserved."),
                 io.Boolean.Input("include_mode", default=False, tooltip="Use Exclude Patterns as a whitelist instead. Only matching tensors are merged; nonmatching tensors are preserved from Model A."),
+                io.Boolean.Input("keep_mode", default=False, tooltip="Invert Discard Patterns into a whitelist: only keep matching layers, and omit nonmatching layers without loading them."),
                 parameter_input("merge"),
             ],
             outputs=[
@@ -911,7 +923,7 @@ class EmbeddingTwoMerger(io.ComfyNode):
                 calc_mode: str, mismatch_mode: str, alignment_mode: str, alpha: float, beta: float,
                 gamma: float, delta: float, epsilon: float, zeta: float, seed: int, output_filename: str, save_dtype: str,
                 process_device: str, exclude_patterns: str, discard_patterns: str,
-                glob_patterns: bool, lazy_load: bool, force_clear_cache: bool, override_dtype: bool, include_mode: bool = False, layer_parameters=None) -> io.NodeOutput:
+                glob_patterns: bool, lazy_load: bool, force_clear_cache: bool, override_dtype: bool, include_mode: bool = False, keep_mode: bool = False, layer_parameters=None) -> io.NodeOutput:
         doc = load_documentation_from_file('merger_2_model_modes.md')
         if execution_mode == "DOCUMENTATION ONLY":
             return io.NodeOutput("Documentation mode active. No merge performed.", doc)
@@ -925,6 +937,7 @@ class EmbeddingTwoMerger(io.ComfyNode):
             "exclude_patterns": exclude_patterns, "discard_patterns": discard_patterns,
             "glob_patterns": glob_patterns,
             "include_mode": include_mode,
+            "keep_mode": keep_mode,
             "layer_parameters": layer_parameters,
             "lazy_load": lazy_load, "force_clear_cache": force_clear_cache,
         }
@@ -971,6 +984,7 @@ class CheckpointThreeMerger(io.ComfyNode):
                 io.Boolean.Input("force_clear_cache", default=False, tooltip="Clear CUDA cache after each layer"),
                 io.Boolean.Input("override_dtype", default=False, tooltip="Force the entire model to be saved as the selected save_dtype. If False (default), higher precision dtypes are preserved."),
                 io.Boolean.Input("include_mode", default=False, tooltip="Use Exclude Patterns as a whitelist instead. Only matching tensors are merged; nonmatching tensors are preserved from Model A."),
+                io.Boolean.Input("keep_mode", default=False, tooltip="Invert Discard Patterns into a whitelist: only keep matching layers, and omit nonmatching layers without loading them."),
                 parameter_input("merge"),
             ],
             outputs=[
@@ -984,7 +998,7 @@ class CheckpointThreeMerger(io.ComfyNode):
                 calc_mode: str, mismatch_mode: str, alignment_mode: str, alpha: float, beta: float,
                 gamma: float, delta: float, epsilon: float, zeta: float, seed: int, output_filename: str, save_dtype: str,
                 process_device: str, exclude_patterns: str, discard_patterns: str,
-                glob_patterns: bool, lazy_load: bool, force_clear_cache: bool, override_dtype: bool, include_mode: bool = False, layer_parameters=None) -> io.NodeOutput:
+                glob_patterns: bool, lazy_load: bool, force_clear_cache: bool, override_dtype: bool, include_mode: bool = False, keep_mode: bool = False, layer_parameters=None) -> io.NodeOutput:
         doc = load_documentation_from_file('merger_3_model_modes.md')
         if execution_mode == "DOCUMENTATION ONLY":
             return io.NodeOutput("Documentation mode active. No merge performed.", doc)
@@ -998,6 +1012,7 @@ class CheckpointThreeMerger(io.ComfyNode):
             "exclude_patterns": exclude_patterns, "discard_patterns": discard_patterns,
             "glob_patterns": glob_patterns,
             "include_mode": include_mode,
+            "keep_mode": keep_mode,
             "layer_parameters": layer_parameters,
             "lazy_load": lazy_load, "force_clear_cache": force_clear_cache,
         }
@@ -1042,6 +1057,7 @@ class ModelThreeMerger(io.ComfyNode):
                 io.Boolean.Input("force_clear_cache", default=False, tooltip="Clear CUDA cache after each layer"),
                 io.Boolean.Input("override_dtype", default=False, tooltip="Force the entire model to be saved as the selected save_dtype. If False (default), higher precision dtypes are preserved."),
                 io.Boolean.Input("include_mode", default=False, tooltip="Use Exclude Patterns as a whitelist instead. Only matching tensors are merged; nonmatching tensors are preserved from Model A."),
+                io.Boolean.Input("keep_mode", default=False, tooltip="Invert Discard Patterns into a whitelist: only keep matching layers, and omit nonmatching layers without loading them."),
                 parameter_input("merge"),
             ],
             outputs=[
@@ -1055,7 +1071,7 @@ class ModelThreeMerger(io.ComfyNode):
                 calc_mode: str, mismatch_mode: str, alignment_mode: str, alpha: float, beta: float,
                 gamma: float, delta: float, epsilon: float, zeta: float, seed: int, output_filename: str, save_dtype: str,
                 process_device: str, exclude_patterns: str, discard_patterns: str,
-                glob_patterns: bool, lazy_load: bool, force_clear_cache: bool, override_dtype: bool, include_mode: bool = False, layer_parameters=None) -> io.NodeOutput:
+                glob_patterns: bool, lazy_load: bool, force_clear_cache: bool, override_dtype: bool, include_mode: bool = False, keep_mode: bool = False, layer_parameters=None) -> io.NodeOutput:
         doc = load_documentation_from_file('merger_3_model_modes.md')
         if execution_mode == "DOCUMENTATION ONLY":
             return io.NodeOutput("Documentation mode active. No merge performed.", doc)
@@ -1069,6 +1085,7 @@ class ModelThreeMerger(io.ComfyNode):
             "exclude_patterns": exclude_patterns, "discard_patterns": discard_patterns,
             "glob_patterns": glob_patterns,
             "include_mode": include_mode,
+            "keep_mode": keep_mode,
             "layer_parameters": layer_parameters,
             "lazy_load": lazy_load, "force_clear_cache": force_clear_cache,
         }
@@ -1113,6 +1130,7 @@ class TextEncoderThreeMerger(io.ComfyNode):
                 io.Boolean.Input("force_clear_cache", default=False, tooltip="Clear CUDA cache after each layer"),
                 io.Boolean.Input("override_dtype", default=False, tooltip="Force the entire model to be saved as the selected save_dtype. If False (default), higher precision dtypes are preserved."),
                 io.Boolean.Input("include_mode", default=False, tooltip="Use Exclude Patterns as a whitelist instead. Only matching tensors are merged; nonmatching tensors are preserved from Model A."),
+                io.Boolean.Input("keep_mode", default=False, tooltip="Invert Discard Patterns into a whitelist: only keep matching layers, and omit nonmatching layers without loading them."),
                 parameter_input("merge"),
             ],
             outputs=[
@@ -1126,7 +1144,7 @@ class TextEncoderThreeMerger(io.ComfyNode):
                 calc_mode: str, mismatch_mode: str, alignment_mode: str, alpha: float, beta: float,
                 gamma: float, delta: float, epsilon: float, zeta: float, seed: int, output_filename: str, save_dtype: str,
                 process_device: str, exclude_patterns: str, discard_patterns: str,
-                glob_patterns: bool, lazy_load: bool, force_clear_cache: bool, override_dtype: bool, include_mode: bool = False, layer_parameters=None) -> io.NodeOutput:
+                glob_patterns: bool, lazy_load: bool, force_clear_cache: bool, override_dtype: bool, include_mode: bool = False, keep_mode: bool = False, layer_parameters=None) -> io.NodeOutput:
         doc = load_documentation_from_file('merger_3_model_modes.md')
         if execution_mode == "DOCUMENTATION ONLY":
             return io.NodeOutput("Documentation mode active. No merge performed.", doc)
@@ -1140,6 +1158,7 @@ class TextEncoderThreeMerger(io.ComfyNode):
             "exclude_patterns": exclude_patterns, "discard_patterns": discard_patterns,
             "glob_patterns": glob_patterns,
             "include_mode": include_mode,
+            "keep_mode": keep_mode,
             "layer_parameters": layer_parameters,
             "lazy_load": lazy_load, "force_clear_cache": force_clear_cache,
         }
@@ -1186,6 +1205,7 @@ class LoRAThreeMerger(io.ComfyNode):
                 io.Boolean.Input("include_1d_diffs", default=False,
                                  tooltip="Merge 1D tensors. When disabled, preserve Model A's 1D tensors unchanged."),
                 io.Boolean.Input("include_mode", default=False, tooltip="Use Exclude Patterns as a whitelist instead. Only matching tensors are merged; nonmatching tensors are preserved from Model A."),
+                io.Boolean.Input("keep_mode", default=False, tooltip="Invert Discard Patterns into a whitelist: only keep matching layers, and omit nonmatching layers without loading them."),
                 parameter_input("merge"),
             ],
             outputs=[
@@ -1200,7 +1220,7 @@ class LoRAThreeMerger(io.ComfyNode):
                 gamma: float, delta: float, epsilon: float, zeta: float, seed: int, output_filename: str, save_dtype: str,
                 process_device: str, exclude_patterns: str, discard_patterns: str,
                 glob_patterns: bool, lazy_load: bool, force_clear_cache: bool, override_dtype: bool,
-                include_1d_diffs: bool, include_mode: bool = False, layer_parameters=None) -> io.NodeOutput:
+                include_1d_diffs: bool, include_mode: bool = False, keep_mode: bool = False, layer_parameters=None) -> io.NodeOutput:
         doc = load_documentation_from_file('merger_3_model_modes.md')
         if execution_mode == "DOCUMENTATION ONLY":
             return io.NodeOutput("Documentation mode active. No merge performed.", doc)
@@ -1214,6 +1234,7 @@ class LoRAThreeMerger(io.ComfyNode):
             "exclude_patterns": exclude_patterns, "discard_patterns": discard_patterns,
             "glob_patterns": glob_patterns,
             "include_mode": include_mode,
+            "keep_mode": keep_mode,
             "layer_parameters": layer_parameters,
             "lazy_load": lazy_load, "force_clear_cache": force_clear_cache,
             "include_1d_diffs": include_1d_diffs,
@@ -1259,6 +1280,7 @@ class EmbeddingThreeMerger(io.ComfyNode):
                 io.Boolean.Input("force_clear_cache", default=False, tooltip="Clear CUDA cache after each layer"),
                 io.Boolean.Input("override_dtype", default=False, tooltip="Force the entire model to be saved as the selected save_dtype. If False (default), higher precision dtypes are preserved."),
                 io.Boolean.Input("include_mode", default=False, tooltip="Use Exclude Patterns as a whitelist instead. Only matching tensors are merged; nonmatching tensors are preserved from Model A."),
+                io.Boolean.Input("keep_mode", default=False, tooltip="Invert Discard Patterns into a whitelist: only keep matching layers, and omit nonmatching layers without loading them."),
                 parameter_input("merge"),
             ],
             outputs=[
@@ -1272,7 +1294,7 @@ class EmbeddingThreeMerger(io.ComfyNode):
                 calc_mode: str, mismatch_mode: str, alignment_mode: str, alpha: float, beta: float,
                 gamma: float, delta: float, epsilon: float, zeta: float, seed: int, output_filename: str, save_dtype: str,
                 process_device: str, exclude_patterns: str, discard_patterns: str,
-                glob_patterns: bool, lazy_load: bool, force_clear_cache: bool, override_dtype: bool, include_mode: bool = False, layer_parameters=None) -> io.NodeOutput:
+                glob_patterns: bool, lazy_load: bool, force_clear_cache: bool, override_dtype: bool, include_mode: bool = False, keep_mode: bool = False, layer_parameters=None) -> io.NodeOutput:
         doc = load_documentation_from_file('merger_3_model_modes.md')
         if execution_mode == "DOCUMENTATION ONLY":
             return io.NodeOutput("Documentation mode active. No merge performed.", doc)
@@ -1286,6 +1308,7 @@ class EmbeddingThreeMerger(io.ComfyNode):
             "exclude_patterns": exclude_patterns, "discard_patterns": discard_patterns,
             "glob_patterns": glob_patterns,
             "include_mode": include_mode,
+            "keep_mode": keep_mode,
             "layer_parameters": layer_parameters,
             "lazy_load": lazy_load, "force_clear_cache": force_clear_cache,
         }

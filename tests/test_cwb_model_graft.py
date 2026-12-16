@@ -50,7 +50,8 @@ def test_cwb_model_graft_schema_and_documentation(graft_mod):
     assert "attention_subpart" in ids
     assert "ffn_subpart" in ids
     assert "custom_key_map" in ids
-    assert ids[-1] == "include_mode"
+    assert ids[-2:] == ["include_mode", "keep_mode"]
+    assert schema.inputs[-1].default is False
 
     doc_out = graft_mod.CWBModelGraft.execute(execution_mode="DOCUMENTATION ONLY")
     filename, docs, report = doc_out.result
@@ -180,3 +181,73 @@ def test_cwb_model_graft_protected_blocks_subparts_and_mismatched_shapes(
     assert torch.linalg.vector_norm(tensors["custom_target.weight"]).item() == pytest.approx(
         torch.linalg.vector_norm(base_custom).item(), rel=1e-5
     )
+
+
+def test_cwb_model_graft_keep_mode_whitelists_and_skips_streaming(monkeypatch, tmp_path, graft_mod):
+    diff_dir = tmp_path / "diffusion_models"
+    diff_dir.mkdir(parents=True, exist_ok=True)
+    save_file(
+        {
+            "layers.0.proj.qkv.weight": torch.zeros((6, 2), dtype=torch.float32),
+            "layers.2.proj.qkv.weight": torch.ones((6, 2), dtype=torch.float32),
+        },
+        str(diff_dir / "base.safetensors"),
+    )
+    save_file(
+        {
+            "layers.0.proj.qkv.weight": torch.full((6, 2), 2.0, dtype=torch.float32),
+            "layers.2.proj.qkv.weight": torch.full((6, 2), 3.0, dtype=torch.float32),
+        },
+        str(diff_dir / "donor.safetensors"),
+    )
+
+    _patch_io(
+        monkeypatch,
+        graft_mod,
+        tmp_path,
+        {"base": str(diff_dir / "base.safetensors"), "donor": str(diff_dir / "donor.safetensors")},
+    )
+
+    streamed_keys = []
+    orig_stream_work_units = graft_mod.stream_work_units
+
+    def spy_stream_work_units(loaders, work_units, *args, **kwargs):
+        for _, source_map in work_units:
+            for keys in source_map.values():
+                streamed_keys.extend(keys)
+        return orig_stream_work_units(loaders, work_units, *args, **kwargs)
+
+    monkeypatch.setattr(graft_mod, "stream_work_units", spy_stream_work_units)
+
+    out = graft_mod.CWBModelGraft.execute(
+        execution_mode="MERGE",
+        model_a="base",
+        model_b="donor",
+        attention_preset="balanced_mean",
+        attention_config=None,
+        ffn_preset="balanced_mean",
+        ffn_config=None,
+        protect_early_blocks=0,
+        attention_block_rule="all_after_protected",
+        ffn_block_rule="all_after_protected",
+        attention_subpart="value_and_output",
+        ffn_subpart="up_only",
+        custom_key_map="",
+        output_filename="grafted_keep",
+        save_dtype="fp32",
+        process_device="cpu",
+        exclude_patterns="",
+        discard_patterns=r"layers\.2",
+        glob_patterns=False,
+        lazy_load=True,
+        force_clear_cache=False,
+        override_dtype=False,
+        include_mode=False,
+        keep_mode=True,
+    )
+
+    rel_name, _, _ = out.result
+    tensors = load_file(str(diff_dir / rel_name))
+    assert set(tensors) == {"layers.2.proj.qkv.weight"}
+    assert "layers.2.proj.qkv.weight" in streamed_keys
+    assert "layers.0.proj.qkv.weight" not in streamed_keys

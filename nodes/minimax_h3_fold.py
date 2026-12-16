@@ -155,12 +155,17 @@ def _plan_adaln_units(
     glob_patterns: bool,
     include_mode: bool,
     *,
+    keep_mode: bool = False,
     pair_bias: bool,
 ) -> list[tuple[str, tuple[str, ...]]]:
     """Group keys into bounded single-tensor or (weight, bias) AdaLN work units."""
     key_set = set(keys)
     consumed: set[str] = set()
     units: list[tuple[str, tuple[str, ...]]] = []
+
+    def _should_discard(k: str) -> bool:
+        matched = _matches_any_pattern(k, compiled_discards, glob_patterns)
+        return (not matched) if keep_mode else matched
 
     def _should_fold(k: str) -> bool:
         matched = _matches_any_pattern(k, compiled_excludes, glob_patterns)
@@ -169,7 +174,7 @@ def _plan_adaln_units(
     for key in keys:
         if key in consumed:
             continue
-        if _matches_any_pattern(key, compiled_discards, glob_patterns):
+        if _should_discard(key):
             units.append(("discard", (key,)))
             continue
         if not _is_adaln(key):
@@ -186,8 +191,8 @@ def _plan_adaln_units(
             pair_bias
             and w_key in key_set
             and b_key in key_set
-            and not _matches_any_pattern(w_key, compiled_discards, glob_patterns)
-            and not _matches_any_pattern(b_key, compiled_discards, glob_patterns)
+            and not _should_discard(w_key)
+            and not _should_discard(b_key)
             and _should_fold(w_key)
             and _should_fold(b_key)
         ):
@@ -238,6 +243,7 @@ def fold_minimax_h3_diffusion_model(
     exclude_patterns: str = "",
     include_mode: bool = False,
     discard_patterns: str = "",
+    keep_mode: bool = False,
     glob_patterns: bool = False,
     curve_rank: int = 8,
     curve_grid: int = 1025,
@@ -263,57 +269,71 @@ def fold_minimax_h3_diffusion_model(
         all_keys = list(handler.keys())
         prefix, time_keys = _detect_time_embedder_keys(all_keys)
 
-        # Step 1: Load time embedder and calculate basis
-        stream = handler.async_stream(
-            list(time_keys.values()),
-            batch_size=1,
-            prefetch_batches=1,
-            pin_memory=False,
-        )
-        time_tensors = {}
-        try:
-            for batch in stream:
-                for k, t in batch:
-                    time_tensors[k] = t
-            table, basis, mean, error = _fold_curve_basis(
-                time_tensors[time_keys["w1"]],
-                time_tensors[time_keys["b1"]],
-                time_tensors[time_keys["w2"]],
-                time_tensors[time_keys["b2"]],
-                curve_grid,
-                curve_rank,
-                device,
-                centered=centered,
-            )
-        finally:
-            time_tensors.clear()
-            for k in time_keys.values():
-                handler.mark_processed(k)
-            stream.close()
+        def _should_discard(k: str) -> bool:
+            matched = _matches_any_pattern(k, compiled_discards, glob_patterns)
+            return (not matched) if keep_mode else matched
 
-        # Determine which AdaLN layers are folded vs kept full width
+        # Determine whether any surviving AdaLN layers are folded or kept full width
+        any_adaln_folded = False
         any_adaln_kept_unfolded = False
         for k in all_keys:
-            if _is_adaln(k) and not _matches_any_pattern(k, compiled_discards, glob_patterns):
+            if _is_adaln(k) and not _should_discard(k):
                 matched = _matches_any_pattern(k, compiled_excludes, glob_patterns)
                 should_fold = matched if include_mode else not matched
-                if not should_fold:
+                if should_fold:
+                    any_adaln_folded = True
+                else:
                     any_adaln_kept_unfolded = True
+                if any_adaln_folded and any_adaln_kept_unfolded:
                     break
 
-        metadata = dict(handler.metadata() or {})
-        if "config" in metadata:
+        table = None
+        basis = None
+        mean = None
+        error = 0.0
+        if any_adaln_folded:
+            # Step 1: Load time embedder and calculate basis
+            stream = handler.async_stream(
+                list(time_keys.values()),
+                batch_size=1,
+                prefetch_batches=1,
+                pin_memory=False,
+            )
+            time_tensors = {}
             try:
-                cfg = json.loads(metadata["config"])
-                if isinstance(cfg, dict):
-                    tf = cfg.setdefault("transformer", {})
-                    tf["adaln_curve_grid"] = table.shape[0]
-                    tf["time_embed_dim"] = table.shape[1]
-                    metadata["config"] = json.dumps(cfg, separators=(",", ":"))
-            except Exception:
-                pass
-        fold_tag = "centered" if centered else "curve"
-        metadata["modelutils_adaln_fold"] = f"rank{table.shape[1]}_{fold_tag}_grid_{table.shape[0]}"
+                for batch in stream:
+                    for k, t in batch:
+                        time_tensors[k] = t
+                table, basis, mean, error = _fold_curve_basis(
+                    time_tensors[time_keys["w1"]],
+                    time_tensors[time_keys["b1"]],
+                    time_tensors[time_keys["w2"]],
+                    time_tensors[time_keys["b2"]],
+                    curve_grid,
+                    curve_rank,
+                    device,
+                    centered=centered,
+                )
+            finally:
+                time_tensors.clear()
+                for k in time_keys.values():
+                    handler.mark_processed(k)
+                stream.close()
+
+        metadata = dict(handler.metadata() or {})
+        if any_adaln_folded and table is not None:
+            if "config" in metadata:
+                try:
+                    cfg = json.loads(metadata["config"])
+                    if isinstance(cfg, dict):
+                        tf = cfg.setdefault("transformer", {})
+                        tf["adaln_curve_grid"] = table.shape[0]
+                        tf["time_embed_dim"] = table.shape[1]
+                        metadata["config"] = json.dumps(cfg, separators=(",", ":"))
+                except Exception:
+                    pass
+            fold_tag = "centered" if centered else "curve"
+            metadata["modelutils_adaln_fold"] = f"rank{table.shape[1]}_{fold_tag}_grid_{table.shape[0]}"
 
         table_key = f"{prefix}adaln_t_table"
         time_embedder_prefix = f"{prefix}time_embedder."
@@ -325,11 +345,12 @@ def fold_minimax_h3_diffusion_model(
             "time_embedder_dropped": 0,
         }
 
-        basis_device = basis.to(device)
+        basis_device = basis.to(device) if basis is not None else None
         mean_device = mean.to(device) if mean is not None else None
 
         with atomic_uel_writer(output_path, metadata) as writer:
-            writer.write_batch([(table_key, table)])
+            if any_adaln_folded and table is not None:
+                writer.write_batch([(table_key, table)])
 
             remaining_keys = [k for k in all_keys if k != table_key]
             work_units = _plan_adaln_units(
@@ -338,6 +359,7 @@ def fold_minimax_h3_diffusion_model(
                 compiled_discards,
                 glob_patterns,
                 include_mode,
+                keep_mode=keep_mode,
                 pair_bias=centered,
             )
             progress = comfy.utils.ProgressBar(len(remaining_keys))
@@ -507,6 +529,11 @@ class MiniMaxH3FoldAdaLN(io.ComfyNode):
                     default=False,
                     tooltip="Invert the exclude filter: only fold layers matching the pattern, and keep everything else untouched.",
                 ),
+                io.Boolean.Input(
+                    "keep_mode",
+                    default=False,
+                    tooltip="Invert Discard Patterns into a whitelist: only keep matching layers, and omit nonmatching layers without loading them.",
+                ),
             ],
             outputs=[
                 io.AnyType.Output(display_name="output_path"),
@@ -528,6 +555,7 @@ class MiniMaxH3FoldAdaLN(io.ComfyNode):
         centered: bool = True,
         exclude_patterns: str = "",
         include_mode: bool = False,
+        keep_mode: bool = False,
     ) -> io.NodeOutput:
         input_path = folder_paths.get_full_path_or_raise(
             "diffusion_models", model_name
@@ -541,6 +569,7 @@ class MiniMaxH3FoldAdaLN(io.ComfyNode):
             exclude_patterns=exclude_patterns,
             include_mode=include_mode,
             discard_patterns=discard_patterns,
+            keep_mode=keep_mode,
             glob_patterns=glob_patterns,
             curve_rank=curve_rank,
             curve_grid=curve_grid,
@@ -558,6 +587,7 @@ def unfold_minimax_h3_diffusion_model(
     exclude_patterns: str = "",
     include_mode: bool = False,
     discard_patterns: str = "",
+    keep_mode: bool = False,
     glob_patterns: bool = False,
     curve_rank: int = 8,
     curve_grid: int = 1025,
@@ -594,84 +624,102 @@ def unfold_minimax_h3_diffusion_model(
         prefix_a = "diffusion_model." if any(k.startswith("diffusion_model.") for k in all_keys_a) else ""
         table_key_a = f"{prefix_a}adaln_t_table"
 
-        table_a = None
-        if table_key_a in all_keys_a:
-            tstream_a = handler_a.async_stream(
-                [table_key_a],
+        def _should_discard(k: str) -> bool:
+            matched = _matches_any_pattern(k, compiled_discards, glob_patterns)
+            return (not matched) if keep_mode else matched
+
+        any_adaln_unfolded = False
+        for k in all_keys_a:
+            if k != table_key_a and _is_adaln(k) and not _should_discard(k):
+                matched = _matches_any_pattern(k, compiled_excludes, glob_patterns)
+                should_unfold = matched if include_mode else not matched
+                if should_unfold:
+                    any_adaln_unfolded = True
+                    break
+
+        metadata = dict(handler_a.metadata() or {})
+        basis = None
+        basis_device = None
+        mean_device = None
+        time_tensors_b: dict[str, torch.Tensor] = {}
+
+        if any_adaln_unfolded:
+            table_a = None
+            if table_key_a in all_keys_a:
+                tstream_a = handler_a.async_stream(
+                    [table_key_a],
+                    batch_size=1,
+                    prefetch_batches=1,
+                    pin_memory=False,
+                )
+                try:
+                    table_a = next(tstream_a)[0][1]
+                finally:
+                    handler_a.mark_processed(table_key_a)
+                    tstream_a.close()
+
+            fold_tag = str(metadata.get("modelutils_adaln_fold", ""))
+            if "_centered_" in fold_tag:
+                is_centered = True
+            elif "_curve_" in fold_tag:
+                is_centered = False
+            elif table_a is not None:
+                is_centered = bool(table_a.float().mean(dim=0).norm().item() < 1e-2)
+            else:
+                is_centered = False
+
+            # Step 1: Compute or align basis from base model (Model B)
+            tstream_b = handler_b.async_stream(
+                list(time_keys_b.values()),
                 batch_size=1,
                 prefetch_batches=1,
                 pin_memory=False,
             )
             try:
-                table_a = next(tstream_a)[0][1]
+                for batch in tstream_b:
+                    for k, t in batch:
+                        time_tensors_b[k] = t
+                if table_a is not None:
+                    basis, mean_cpu, error = _align_basis_from_table(
+                        table_a,
+                        time_tensors_b[time_keys_b["w1"]],
+                        time_tensors_b[time_keys_b["b1"]],
+                        time_tensors_b[time_keys_b["w2"]],
+                        time_tensors_b[time_keys_b["b2"]],
+                        device,
+                        centered=is_centered,
+                    )
+                else:
+                    _, basis, mean_cpu, error = _fold_curve_basis(
+                        time_tensors_b[time_keys_b["w1"]],
+                        time_tensors_b[time_keys_b["b1"]],
+                        time_tensors_b[time_keys_b["w2"]],
+                        time_tensors_b[time_keys_b["b2"]],
+                        curve_grid,
+                        curve_rank,
+                        device,
+                        centered=is_centered,
+                    )
             finally:
-                handler_a.mark_processed(table_key_a)
-                tstream_a.close()
+                del table_a
+                for k in time_keys_b.values():
+                    handler_b.mark_processed(k)
+                tstream_b.close()
 
-        metadata = dict(handler_a.metadata() or {})
-        fold_tag = str(metadata.get("modelutils_adaln_fold", ""))
-        if "_centered_" in fold_tag:
-            is_centered = True
-        elif "_curve_" in fold_tag:
-            is_centered = False
-        elif table_a is not None:
-            is_centered = bool(table_a.float().mean(dim=0).norm().item() < 1e-2)
-        else:
-            is_centered = False
+            basis_device = basis.to(device)
+            mean_device = mean_cpu.to(device) if mean_cpu is not None else None
 
-        # Step 1: Compute or align basis from base model (Model B)
-        tstream_b = handler_b.async_stream(
-            list(time_keys_b.values()),
-            batch_size=1,
-            prefetch_batches=1,
-            pin_memory=False,
-        )
-        time_tensors_b = {}
-        try:
-            for batch in tstream_b:
-                for k, t in batch:
-                    time_tensors_b[k] = t
-            if table_a is not None:
-                basis, mean_cpu, error = _align_basis_from_table(
-                    table_a,
-                    time_tensors_b[time_keys_b["w1"]],
-                    time_tensors_b[time_keys_b["b1"]],
-                    time_tensors_b[time_keys_b["w2"]],
-                    time_tensors_b[time_keys_b["b2"]],
-                    device,
-                    centered=is_centered,
-                )
-            else:
-                _, basis, mean_cpu, error = _fold_curve_basis(
-                    time_tensors_b[time_keys_b["w1"]],
-                    time_tensors_b[time_keys_b["b1"]],
-                    time_tensors_b[time_keys_b["w2"]],
-                    time_tensors_b[time_keys_b["b2"]],
-                    curve_grid,
-                    curve_rank,
-                    device,
-                    centered=is_centered,
-                )
-        finally:
-            del table_a
-            for k in time_keys_b.values():
-                handler_b.mark_processed(k)
-            tstream_b.close()
-
-        basis_device = basis.to(device)
-        mean_device = mean_cpu.to(device) if mean_cpu is not None else None
-
-        if "config" in metadata:
-            try:
-                cfg = json.loads(metadata["config"])
-                if isinstance(cfg, dict):
-                    tf = cfg.setdefault("transformer", {})
-                    tf.pop("adaln_curve_grid", None)
-                    tf["time_embed_dim"] = basis.shape[0]
-                    metadata["config"] = json.dumps(cfg, separators=(",", ":"))
-            except Exception:
-                pass
-        metadata["modelutils_adaln_unfold"] = f"reconstructed_rank{basis.shape[1]}_with_base"
+            if "config" in metadata:
+                try:
+                    cfg = json.loads(metadata["config"])
+                    if isinstance(cfg, dict):
+                        tf = cfg.setdefault("transformer", {})
+                        tf.pop("adaln_curve_grid", None)
+                        tf["time_embed_dim"] = basis.shape[0]
+                        metadata["config"] = json.dumps(cfg, separators=(",", ":"))
+                except Exception:
+                    pass
+            metadata["modelutils_adaln_unfold"] = f"reconstructed_rank{basis.shape[1]}_with_base"
 
         counts = {
             "unfolded": 0,
@@ -681,12 +729,13 @@ def unfold_minimax_h3_diffusion_model(
         }
 
         with atomic_uel_writer(output_path, metadata) as writer:
-            # Emit the 4 time_embedder tensors restored from Model B
-            for _, base_k in time_keys_b.items():
-                target_k = f"{prefix_a}{base_k.removeprefix(prefix_b)}"
-                if not _matches_any_pattern(target_k, compiled_discards, glob_patterns):
-                    writer.write_batch([(target_k, time_tensors_b[base_k])])
-                    counts["time_embedder_restored"] += 1
+            if any_adaln_unfolded:
+                # Emit the 4 time_embedder tensors restored from Model B
+                for _, base_k in time_keys_b.items():
+                    target_k = f"{prefix_a}{base_k.removeprefix(prefix_b)}"
+                    if not _should_discard(target_k):
+                        writer.write_batch([(target_k, time_tensors_b[base_k])])
+                        counts["time_embedder_restored"] += 1
 
             time_tensors_b.clear()
 
@@ -697,6 +746,7 @@ def unfold_minimax_h3_diffusion_model(
                 compiled_discards,
                 glob_patterns,
                 include_mode,
+                keep_mode=keep_mode,
                 pair_bias=mean_device is not None,
             )
             progress = comfy.utils.ProgressBar(len(remaining_keys_a))
@@ -882,6 +932,11 @@ class MiniMaxH3UnfoldAdaLN(io.ComfyNode):
                     default=False,
                     tooltip="Invert the exclude filter: only unfold layers matching the pattern, and keep everything else untouched.",
                 ),
+                io.Boolean.Input(
+                    "keep_mode",
+                    default=False,
+                    tooltip="Invert Discard Patterns into a whitelist: only keep matching layers, and omit nonmatching layers without loading them.",
+                ),
             ],
             outputs=[
                 io.AnyType.Output(display_name="output_path"),
@@ -903,6 +958,7 @@ class MiniMaxH3UnfoldAdaLN(io.ComfyNode):
         process_device: str = "cuda",
         exclude_patterns: str = "",
         include_mode: bool = False,
+        keep_mode: bool = False,
     ) -> io.NodeOutput:
         model_a_path = folder_paths.get_full_path_or_raise(
             "diffusion_models", model_a
@@ -920,6 +976,7 @@ class MiniMaxH3UnfoldAdaLN(io.ComfyNode):
             exclude_patterns=exclude_patterns,
             include_mode=include_mode,
             discard_patterns=discard_patterns,
+            keep_mode=keep_mode,
             glob_patterns=glob_patterns,
             curve_rank=curve_rank,
             curve_grid=curve_grid,

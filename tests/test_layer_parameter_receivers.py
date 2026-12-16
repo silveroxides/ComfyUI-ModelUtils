@@ -41,7 +41,12 @@ def test_all_39_receivers_append_optional_typed_socket(module_name, count):
     for node in classes:
         schema = node.define_schema()
         input_ids = [item.id for item in schema.inputs]
-        assert input_ids[-2:] == ["include_mode", "layer_parameters"], schema.node_id
+        if "discard_patterns" in input_ids:
+            assert input_ids[-3:] == ["include_mode", "keep_mode", "layer_parameters"], schema.node_id
+            assert isinstance(schema.inputs[-2], io.Boolean.Input), schema.node_id
+            assert schema.inputs[-2].default is False, schema.node_id
+        else:
+            assert input_ids[-2:] == ["include_mode", "layer_parameters"], schema.node_id
         assert input_ids.count("layer_parameters") == 1
         socket = schema.inputs[-1]
         assert socket.optional
