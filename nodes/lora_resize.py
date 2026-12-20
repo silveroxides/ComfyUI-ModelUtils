@@ -236,7 +236,7 @@ def is_direct_diff_key(key: str) -> bool:
 
 def select_output_dtype(
     source_dtypes: List[torch.dtype],
-    requested_dtype: torch.dtype,
+    requested_dtype: Optional[torch.dtype],
     force: bool = False,
     is_1d_diff: bool = False,
 ) -> torch.dtype:
@@ -247,6 +247,8 @@ def select_output_dtype(
         return torch.float32
     floating_dtypes = {torch.float16, torch.bfloat16, torch.float32, torch.float64}
     if source_dtypes and not any(dtype in floating_dtypes for dtype in source_dtypes):
+        return source_dtypes[0]
+    if requested_dtype is None:
         return source_dtypes[0]
     return requested_dtype
 
@@ -2130,7 +2132,7 @@ def merge_loras_to_model(
     lora_weights: List[float],
     base_model_path: str,
     device: str,
-    save_dtype: torch.dtype,
+    save_dtype: Optional[torch.dtype],
     output_filename: str,
     skip_patterns_str: str = "",
     verbose: bool = True,
@@ -2152,7 +2154,7 @@ def merge_loras_to_model(
         lora_weights: List of weight strengths (0.0-2.0) for each LoRA
         base_model_path: Path to base model
         device: Processing device
-        save_dtype: Output dtype
+        save_dtype: Optional output dtype override; None preserves each non-quantized tensor's own base dtype
         output_filename: Output filename (without extension)
         skip_patterns_str: Regex patterns for layers to skip
         verbose: Print progress info
@@ -2183,6 +2185,12 @@ def merge_loras_to_model(
         base_quant = DiffusionQuantization(
             base_handler, base_model_path, "LoRA Merge To Model base model"
         )
+        if save_dtype is None and base_quant.quantized_keys:
+            raise ValueError(
+                "[LoRA Merge To Model] Base model contains quantized diffusion weights "
+                f"({len(base_quant.quantized_keys)} keys); preserving per-tensor dtype "
+                "without an explicit/reference dtype is unsupported for decoded quantized weights."
+            )
         base_low_bit_keys = base_quant.isolated_low_bit_keys
         lora_low_bit_keys = [
             inspect_low_bit_input(
@@ -2598,14 +2606,14 @@ def merge_loras_to_model(
                             down_key = block_keys["down"]
                             up_key = block_keys["up"]
                             alpha_tensor = tensors.get(block_keys.get("alpha"))
+                            up_fp32 = tensors[up_key].to(dtype=torch.float32)
                             tensors[down_key], tensors[up_key] = normalize_lora_pair(
                                 tensors[down_key],
-                                tensors[up_key],
+                                up_fp32,
                                 alpha_tensor,
                                 layer=block_name,
                             )
-                            loaded[(info["index"], down_key)] = tensors[down_key]
-                            loaded[(info["index"], up_key)] = tensors[up_key]
+                            del up_fp32
                             if "alpha" in block_keys:
                                 tensors.pop(block_keys["alpha"], None)
                             alpha = None
@@ -2957,7 +2965,6 @@ class LoRAMergeToModel(io.ComfyNode):
                 io.String.Input("skip_patterns", default="", multiline=True,
                                tooltip="Regex patterns for base tensor keys to omit, or to include when Include Mode is enabled. Guarded low-bit base tensors are always preserved."),
                 io.String.Input("output_filename", default="merged_model", tooltip="Output filename without extension, written under ComfyUI's diffusion-model directory."),
-                io.Combo.Input("save_dtype", options=["fp16", "bf16", "fp32"], default="fp16", tooltip="Data type used to save the model after applying the LoRA."),
                 io.Combo.Input("device", options=["cuda", "cpu"], default="cuda", tooltip="Device used for per-layer LoRA application; CUDA out-of-memory retries the affected layer on CPU."),
                 io.Boolean.Input("lazy_load", default=True, tooltip="Low memory mode: load tensors from disk on demand"),
                 io.Boolean.Input("force_clear_cache", default=False, tooltip="Clear CUDA cache after each layer (slower but saves VRAM)"),
@@ -2977,7 +2984,7 @@ class LoRAMergeToModel(io.ComfyNode):
     def execute(cls, base_model, lora_count,
                 lora_1, weight_1, lora_2, weight_2, lora_3, weight_3, lora_4, weight_4,
                 lora_5, weight_5, lora_6, weight_6, lora_7, weight_7, lora_8, weight_8,
-                skip_patterns, output_filename, save_dtype, device, lazy_load, force_clear_cache,
+                skip_patterns, output_filename, device, lazy_load, force_clear_cache,
                 include_1d_diffs, include_mode=False) -> io.NodeOutput:
 
         # Build LoRA list based on count
@@ -2993,14 +3000,13 @@ class LoRAMergeToModel(io.ComfyNode):
         lora_names, lora_weights = zip(*valid_loras)
         lora_paths = [folder_paths.get_full_path_or_raise("loras", name) for name in lora_names]
         base_path = folder_paths.get_full_path_or_raise("diffusion_models", base_model)
-        dtype = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}[save_dtype]
 
         path, report = merge_loras_to_model(
             lora_paths=list(lora_paths),
             lora_weights=list(lora_weights),
             base_model_path=base_path,
             device=device,
-            save_dtype=dtype,
+            save_dtype=None,
             output_filename=output_filename,
             skip_patterns_str=skip_patterns,
             lazy_load=lazy_load,

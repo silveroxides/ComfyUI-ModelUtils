@@ -526,11 +526,12 @@ def test_merge_to_model_node_returns_path_blank_line_report(
         "one.safetensors", 1.0,
         "None", 1.0, "None", 1.0, "None", 1.0,
         "None", 1.0, "None", 1.0, "None", 1.0, "None", 1.0,
-        "", "merged", "fp32", "cpu", True, False, False,
+        "", "merged", "cpu", True, False, False,
         include_mode=include_mode,
     )
 
     assert result.result == ("merged.safetensors", "SUCCESS\nDETAILS")
+    assert received["save_dtype"] is None
     assert received["include_mode"] is include_mode
 
 
@@ -1067,3 +1068,139 @@ def test_generic_lora_merge_normalizes_alpha_before_factor_merge(
         torch.full((2, 1), 2.0),
     )
     assert not any(key.endswith(".alpha") for key in tensors)
+
+
+def test_merge_to_model_matches_core_bf16_calculate_weight(tmp_path, modules):
+    import comfy.float as comfy_float
+    import comfy.lora as comfy_lora
+    from comfy.weight_adapter.lora import LoRAAdapter
+
+    resize, _ = modules
+    torch.manual_seed(0)
+    base_weight = torch.randn((8, 6), dtype=torch.bfloat16)
+    lora_down = torch.randn((4, 6), dtype=torch.bfloat16)
+    lora_up = torch.randn((8, 4), dtype=torch.bfloat16)
+    alpha = torch.tensor(32.0, dtype=torch.float32)
+    strength = 0.73
+
+    base_path = tmp_path / "base_bf16.safetensors"
+    lora_path = tmp_path / "lora_bf16.safetensors"
+    save_file({"model.diffusion_model.layer.weight": base_weight}, str(base_path))
+    save_file({
+        "diffusion_model.layer.lora_down.weight": lora_down,
+        "diffusion_model.layer.lora_up.weight": lora_up,
+        "diffusion_model.layer.alpha": alpha,
+    }, str(lora_path))
+
+    output = resize.merge_loras_to_model(
+        [str(lora_path)], [strength], str(base_path), "cpu", None, "core_parity", verbose=False
+    )
+    merged = load_file(output)["model.diffusion_model.layer.weight"]
+
+    adapter = LoRAAdapter.load(
+        "diffusion_model.layer",
+        {
+            "diffusion_model.layer.lora_down.weight": lora_down,
+            "diffusion_model.layer.lora_up.weight": lora_up,
+        },
+        alpha,
+        None,
+        set(),
+    )
+    core_fp32 = comfy_lora.calculate_weight(
+        [(strength, adapter, 1.0, None, None)],
+        base_weight.to(dtype=torch.float32, copy=True),
+        "model.diffusion_model.layer.weight",
+        intermediate_dtype=torch.float32,
+    )
+    expected = comfy_float.stochastic_rounding(core_fp32, torch.bfloat16, seed=0)
+
+    assert merged.dtype == torch.bfloat16
+    assert torch.equal(merged, expected)
+
+
+def test_merge_to_model_preserves_mixed_bf16_fp16_fp32_base_dtypes(tmp_path, modules):
+    resize, _ = modules
+    base_path = tmp_path / "mixed_base.safetensors"
+    lora_path = tmp_path / "mixed_lora.safetensors"
+    save_file({
+        "model.diffusion_model.bf16.weight": torch.zeros((2, 2), dtype=torch.bfloat16),
+        "model.diffusion_model.fp16.weight": torch.zeros((2, 2), dtype=torch.float16),
+        "model.diffusion_model.fp32.weight": torch.zeros((2, 2), dtype=torch.float32),
+        "model.diffusion_model.untouched_bf16.weight": torch.ones((2, 2), dtype=torch.bfloat16),
+        "model.diffusion_model.untouched_fp16.weight": torch.ones((2, 2), dtype=torch.float16),
+    }, str(base_path))
+    save_file({
+        "diffusion_model.bf16.lora_down.weight": torch.ones((1, 2), dtype=torch.float32),
+        "diffusion_model.bf16.lora_up.weight": torch.ones((2, 1), dtype=torch.float32),
+        "diffusion_model.fp16.lora_down.weight": torch.ones((1, 2), dtype=torch.float32),
+        "diffusion_model.fp16.lora_up.weight": torch.ones((2, 1), dtype=torch.float32),
+        "diffusion_model.fp32.lora_down.weight": torch.ones((1, 2), dtype=torch.float32),
+        "diffusion_model.fp32.lora_up.weight": torch.ones((2, 1), dtype=torch.float32),
+    }, str(lora_path))
+
+    output = resize.merge_loras_to_model(
+        [str(lora_path)], [0.5], str(base_path), "cpu", None, "mixed_preserved", verbose=False
+    )
+    tensors = load_file(output)
+
+    assert tensors["model.diffusion_model.bf16.weight"].dtype == torch.bfloat16
+    assert tensors["model.diffusion_model.fp16.weight"].dtype == torch.float16
+    assert tensors["model.diffusion_model.fp32.weight"].dtype == torch.float32
+    assert tensors["model.diffusion_model.untouched_bf16.weight"].dtype == torch.bfloat16
+    assert tensors["model.diffusion_model.untouched_fp16.weight"].dtype == torch.float16
+
+
+def test_merge_to_model_does_not_mutate_loaded_lora_up_on_alpha_fold(tmp_path, modules, monkeypatch):
+    resize, _ = modules
+    base_path = tmp_path / "base_nomut.safetensors"
+    lora_path = tmp_path / "lora_nomut.safetensors"
+    save_file({"model.diffusion_model.layer.weight": torch.zeros((2, 2), dtype=torch.bfloat16)}, str(base_path))
+    up_orig = torch.ones((2, 2), dtype=torch.bfloat16)
+    save_file({
+        "diffusion_model.layer.lora_down.weight": torch.ones((2, 2), dtype=torch.bfloat16),
+        "diffusion_model.layer.lora_up.weight": up_orig,
+        "diffusion_model.layer.alpha": torch.tensor(8.0, dtype=torch.float32),
+    }, str(lora_path))
+
+    seen_loaded = []
+    real_stream = resize.stream_work_units
+
+    def spy_stream(*args, **kwargs):
+        for logical_key, loaded in real_stream(*args, **kwargs):
+            seen_loaded.append(loaded)
+            yield logical_key, loaded
+            for (idx, key), val in loaded.items():
+                if idx != -1 and key.endswith("lora_up.weight"):
+                    assert val.dtype == torch.bfloat16
+                    assert torch.equal(val, up_orig)
+
+    monkeypatch.setattr(resize, "stream_work_units", spy_stream)
+    resize.merge_loras_to_model(
+        [str(lora_path)], [1.0], str(base_path), "cpu", None, "nomut", verbose=False
+    )
+    assert seen_loaded
+
+
+def test_merge_to_model_rejects_quantized_base_without_save_dtype(tmp_path, modules, monkeypatch):
+    resize, _ = modules
+    base_path = tmp_path / "quant_base.safetensors"
+    lora_path = tmp_path / "quant_lora.safetensors"
+    save_file({"model.diffusion_model.layer.weight": torch.zeros((2, 2), dtype=torch.bfloat16)}, str(base_path))
+    save_file({
+        "diffusion_model.layer.lora_down.weight": torch.ones((1, 2), dtype=torch.float32),
+        "diffusion_model.layer.lora_up.weight": torch.ones((2, 1), dtype=torch.float32),
+    }, str(lora_path))
+
+    real_quant = resize.DiffusionQuantization
+
+    class FakeQuant(real_quant):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.quantized_keys = {"model.diffusion_model.layer.weight"}
+
+    monkeypatch.setattr(resize, "DiffusionQuantization", FakeQuant)
+    with pytest.raises(ValueError, match="quantized diffusion weights"):
+        resize.merge_loras_to_model(
+            [str(lora_path)], [1.0], str(base_path), "cpu", None, "quant_fail", verbose=False
+        )
