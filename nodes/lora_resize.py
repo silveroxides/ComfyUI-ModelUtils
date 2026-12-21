@@ -2141,6 +2141,14 @@ def merge_loras_to_model(
     include_1d_diffs: bool = False,
     return_report: bool = False,
     include_mode: bool = False,
+    rounding_mode: str = "nearest",
+    rounding_seed: int = 0,
+    export_residual_lora: bool = False,
+    residual_rank_mode: str = "sv_fro",
+    residual_max_rank: int = 32,
+    residual_mode_param: float = 0.999,
+    residual_iterations: int = 3,
+    residual_output_filename: str = "",
 ) -> str | tuple[str, str]:
     """
     Merge multiple LoRAs into a base model and save the result directly.
@@ -2427,6 +2435,36 @@ def merge_loras_to_model(
             pin_memory=str(device).startswith("cuda"),
         )
 
+        if rounding_mode not in _MERGE_ROUNDING_MODES:
+            raise ValueError(f"Unsupported rounding_mode: {rounding_mode}")
+        if residual_rank_mode not in _RESIDUAL_RANK_MODES:
+            raise ValueError(f"Unsupported residual_rank_mode: {residual_rank_mode}")
+
+        residual_output_path = ""
+        if export_residual_lora:
+            res_name = residual_output_filename.strip() or f"{output_filename}_residual"
+            residual_output_path, _ = canonical_model_artifact_path("loras", res_name)
+        residual_metadata = {
+            "modelutils_residual_source_model": os.path.basename(output_path),
+            "modelutils_residual_rounding_mode": str(rounding_mode),
+            "modelutils_residual_rank_mode": str(residual_rank_mode),
+            "modelutils_residual_max_rank": str(int(residual_max_rank)),
+            "modelutils_residual_mode_param": str(float(residual_mode_param)),
+            "modelutils_residual_iterations": str(int(residual_iterations)),
+        }
+        residual_writer_context = None
+        residual_writer = None
+        residual_stats = {
+            "captured_layers": 0,
+            "exact_zero_layers": 0,
+            "skipped_full_layers": 0,
+            "ranks": [],
+            "delta_fro_sq": 0.0,
+            "raw_res_fro_sq": 0.0,
+            "final_res_fro_sq": 0.0,
+        }
+        layer_counter = 0
+
         writer_context = atomic_uel_writer(output_path, base_metadata)
         writer = writer_context.__enter__()
         try:
@@ -2523,6 +2561,16 @@ def merge_loras_to_model(
                         del cpu_base
 
                         base_dtype = base_quant.logical_dtype(base_key, save_dtype)
+                        snapshot_target_dtype = select_output_dtype(
+                            [base_dtype], save_dtype, is_1d_diff=False
+                        )
+                        orig_base_snapshot = (
+                            base_weight.clone()
+                            if export_residual_lora
+                            and base_weight.ndim in (2, 4)
+                            and snapshot_target_dtype in (torch.bfloat16, torch.float16)
+                            else None
+                        )
                         applied_1d_diff = False
                         applied = False
 
@@ -2703,7 +2751,69 @@ def merge_loras_to_model(
                             save_dtype,
                             is_1d_diff=applied_1d_diff,
                         )
-                        writer.write(base_key, base_weight.to(target_dtype).cpu().contiguous())
+                        layer_seed = (int(rounding_seed) + layer_counter) & 0x7FFFFFFF
+                        layer_counter += 1
+                        can_fold_residual = (
+                            export_residual_lora
+                            and applied
+                            and base_weight.ndim in (2, 4)
+                            and target_dtype in (torch.bfloat16, torch.float16)
+                        )
+                        if can_fold_residual:
+                            if orig_base_snapshot is not None:
+                                delta_fro = float(torch.linalg.norm(base_weight - orig_base_snapshot).item())
+                                residual_stats["delta_fro_sq"] += delta_fro * delta_fro
+                                del orig_base_snapshot
+                                orig_base_snapshot = None
+                            folded_q, res_pair, layer_res = _fold_with_residual(
+                                base_weight,
+                                target_dtype=target_dtype,
+                                device=device,
+                                rounding_mode=rounding_mode,
+                                layer_seed=layer_seed,
+                                rank_mode=residual_rank_mode,
+                                max_rank=residual_max_rank,
+                                mode_param=residual_mode_param,
+                                iterations=residual_iterations,
+                            )
+                            writer.write(base_key, folded_q.cpu().contiguous())
+                            del folded_q
+                            residual_stats["raw_res_fro_sq"] += layer_res["raw_residual_fro"] ** 2
+                            residual_stats["final_res_fro_sq"] += layer_res["final_residual_fro"] ** 2
+                            if res_pair is not None:
+                                down_fp32, up_fp32, rank = res_pair
+                                if residual_writer is None:
+                                    residual_writer_context = atomic_uel_writer(
+                                        residual_output_path,
+                                        residual_metadata,
+                                    )
+                                    residual_writer = residual_writer_context.__enter__()
+                                core_key = base_key[:-7] if base_key.endswith(".weight") else base_key
+                                residual_writer.write(f"{core_key}.lora_down.weight", down_fp32)
+                                residual_writer.write(f"{core_key}.lora_up.weight", up_fp32)
+                                residual_writer.write(
+                                    f"{core_key}.alpha",
+                                    torch.tensor(float(rank), dtype=torch.float32),
+                                )
+                                residual_stats["captured_layers"] += 1
+                                residual_stats["ranks"].append(rank)
+                                del down_fp32, up_fp32
+                            elif layer_res["skipped_full"]:
+                                residual_stats["skipped_full_layers"] += 1
+                            else:
+                                residual_stats["exact_zero_layers"] += 1
+                        else:
+                            if orig_base_snapshot is not None:
+                                del orig_base_snapshot
+                                orig_base_snapshot = None
+                            rounded = _round_to_dtype(
+                                base_weight,
+                                target_dtype,
+                                rounding_mode=rounding_mode,
+                                seed=layer_seed,
+                            )
+                            writer.write(base_key, rounded.cpu().contiguous())
+                            del rounded
                         del base_weight
                         stats["merged" if applied else "mapped_unmodified"] += 1
                         if applied:
@@ -2753,10 +2863,18 @@ def merge_loras_to_model(
                     pbar.update(1)
         except BaseException as exc:
             streamed_units.close()
+            if residual_writer_context is not None:
+                res_ctx = residual_writer_context
+                residual_writer_context = None
+                res_ctx.__exit__(type(exc), exc, exc.__traceback__)
             writer_context.__exit__(type(exc), exc, exc.__traceback__)
             raise
         else:
             streamed_units.close()
+            if residual_writer_context is not None:
+                res_ctx = residual_writer_context
+                residual_writer_context = None
+                res_ctx.__exit__(None, None, None)
             writer_context.__exit__(None, None, None)
 
         adapter_outcomes = {
@@ -2884,6 +3002,47 @@ def merge_loras_to_model(
         else:
             report_lines.append("- None")
 
+        report_lines.extend(["", "ROUNDING & RESIDUAL FOLDING"])
+        report_lines.append(
+            f"- Rounding mode: {rounding_mode}"
+            + (f" (seed={int(rounding_seed)})" if rounding_mode == "stochastic" else "")
+        )
+        if export_residual_lora:
+            raw_fro = residual_stats["raw_res_fro_sq"] ** 0.5
+            final_fro = residual_stats["final_res_fro_sq"] ** 0.5
+            delta_fro = residual_stats["delta_fro_sq"] ** 0.5
+            report_lines.append(
+                f"- Residual config: mode={residual_rank_mode}, max_rank={int(residual_max_rank)}, "
+                f"param={float(residual_mode_param)}, iterations={int(residual_iterations)}"
+            )
+            if residual_stats["captured_layers"] > 0:
+                ranks = residual_stats["ranks"]
+                report_lines.append(f"- Residual LoRA saved: {residual_output_path}")
+                report_lines.append(
+                    f"- Captured layers: {residual_stats['captured_layers']} "
+                    f"(exact-zero skipped: {residual_stats['exact_zero_layers']}, "
+                    f"full-rank skipped: {residual_stats['skipped_full_layers']})"
+                )
+                report_lines.append(
+                    f"- Residual rank min/avg/max: {min(ranks)} / {sum(ranks) / len(ranks):.1f} / {max(ranks)}"
+                )
+            else:
+                report_lines.append(
+                    f"- Residual LoRA not written: 0 layers captured "
+                    f"(exact-zero skipped: {residual_stats['exact_zero_layers']}, "
+                    f"full-rank skipped: {residual_stats['skipped_full_layers']})"
+                )
+            if delta_fro > 0.0:
+                report_lines.append(
+                    f"- Naive rounding loss ||R_before||_F / ||dW||_F: {100.0 * raw_fro / delta_fro:.4f}%"
+                )
+            if raw_fro > 0.0:
+                report_lines.append(
+                    f"- Error remaining ||R_after||_F / ||R_before||_F: {100.0 * final_fro / raw_fro:.4f}%"
+                )
+        else:
+            report_lines.append("- Residual export: disabled")
+
         report = "\n".join(report_lines).rstrip()
         if verbose:
             retained = sum(len(base_outcomes[name]) for name in base_detail_sections)
@@ -2906,6 +3065,164 @@ def merge_loras_to_model(
         cleanup_after_operation()
 
 
+_RESIDUAL_RANK_MODES = (
+    "sv_fro",
+    "fixed",
+    "sv_knee",
+    "sv_cumulative_knee",
+    "sv_cumulative",
+    "threshold",
+)
+_MERGE_ROUNDING_MODES = ("nearest", "stochastic")
+
+
+def _round_to_dtype(
+    tensor: torch.Tensor,
+    target_dtype: torch.dtype,
+    rounding_mode: str = "nearest",
+    seed: int = 0,
+) -> torch.Tensor:
+    """Round tensor to target_dtype using round-to-nearest or unbiased stochastic rounding."""
+    if rounding_mode == "nearest" or target_dtype not in (torch.bfloat16, torch.float16):
+        return tensor.to(dtype=target_dtype)
+    if rounding_mode != "stochastic":
+        raise ValueError(f"Unsupported rounding_mode: {rounding_mode}")
+
+    x = tensor if tensor.dtype == torch.float32 else tensor.to(dtype=torch.float32)
+    approx = x.to(dtype=target_dtype)
+    approx_f32 = approx.to(dtype=torch.float32)
+    pos_inf = torch.full_like(approx, float("inf"))
+    neg_inf = torch.full_like(approx, float("-inf"))
+    above = approx_f32 > x
+    lo = torch.where(above, torch.nextafter(approx, neg_inf), approx)
+    hi = torch.where(above, approx, torch.nextafter(approx, pos_inf))
+    lo_f32 = lo.to(dtype=torch.float32)
+    hi_f32 = hi.to(dtype=torch.float32)
+    span = hi_f32 - lo_f32
+    valid = (
+        torch.isfinite(x)
+        & torch.isfinite(lo_f32)
+        & torch.isfinite(hi_f32)
+        & (span > 0)
+    )
+    safe_span = torch.where(valid, span, torch.ones_like(span))
+    prob = torch.where(valid, (x - lo_f32) / safe_span, torch.zeros_like(x))
+    gen = torch.Generator(device=x.device).manual_seed(int(seed) & 0x7FFFFFFF)
+    draw = torch.rand(x.shape, generator=gen, device=x.device, dtype=torch.float32)
+    return torch.where(valid, torch.where(draw < prob, hi, lo), approx)
+
+
+def _fold_with_residual(
+    merged_fp32: torch.Tensor,
+    target_dtype: torch.dtype,
+    device: str,
+    rounding_mode: str,
+    layer_seed: int,
+    rank_mode: str,
+    max_rank: int,
+    mode_param: float,
+    iterations: int,
+) -> tuple[torch.Tensor, Optional[tuple[torch.Tensor, torch.Tensor, int]], dict]:
+    """Fold an FP32 target weight into target_dtype with alternating low-rank SVD residual capture."""
+    from .extraction_stream import retry_cuda_oom_on_cpu
+    from .lora_extract_svd import _svd_extract_conv, _svd_extract_linear
+
+    if rank_mode not in _RESIDUAL_RANK_MODES:
+        raise ValueError(f"Unsupported residual_rank_mode: {rank_mode}")
+    if merged_fp32.ndim not in (2, 4):
+        raise ValueError(f"Residual folding requires 2D or 4D weights, got {merged_fp32.ndim}D")
+
+    svd_fn = _svd_extract_linear if merged_fp32.ndim == 2 else _svd_extract_conv
+    effective_param = float(max_rank) if rank_mode == "fixed" else float(mode_param)
+    low_rank_approx: Optional[torch.Tensor] = None
+    best_q: Optional[torch.Tensor] = None
+    best_pair: Optional[tuple[torch.Tensor, torch.Tensor, int]] = None
+    raw_res_fro: Optional[float] = None
+    final_res_fro = 0.0
+    skipped_full = False
+
+    total_iters = max(1, int(iterations))
+    for iter_idx in range(total_iters):
+        candidate = merged_fp32 if low_rank_approx is None else (merged_fp32 - low_rank_approx)
+        q = _round_to_dtype(
+            candidate,
+            target_dtype,
+            rounding_mode=rounding_mode,
+            seed=layer_seed + iter_idx,
+        )
+        residual = merged_fp32 - q.to(dtype=torch.float32)
+        res_fro = float(torch.linalg.norm(residual).item())
+        if raw_res_fro is None:
+            raw_res_fro = res_fro
+        if res_fro == 0.0:
+            best_q = q
+            best_pair = None
+            final_res_fro = 0.0
+            del residual
+            break
+
+        def _run_svd(run_device: str):
+            return svd_fn(
+                residual,
+                mode=rank_mode,
+                mode_param=effective_param,
+                device=run_device,
+                max_rank=int(max_rank),
+            )
+
+        result, mode_str = retry_cuda_oom_on_cpu(
+            lambda: _run_svd(device),
+            lambda: _run_svd("cpu"),
+            device,
+        )
+        if mode_str == "full" or result is None:
+            skipped_full = (mode_str == "full") and (best_pair is None)
+            if best_q is None:
+                best_q = q
+                final_res_fro = res_fro
+            del residual
+            break
+
+        down_t, up_t, _ = result
+        rank = int(down_t.shape[0])
+        if rank <= 0:
+            if best_q is None:
+                best_q = q
+                final_res_fro = res_fro
+            del residual
+            break
+
+        up_fp32 = up_t.to(device=merged_fp32.device, dtype=torch.float32)
+        down_fp32 = down_t.to(device=merged_fp32.device, dtype=torch.float32)
+        if merged_fp32.ndim == 2:
+            recon = up_fp32 @ down_fp32
+        else:
+            recon = (up_fp32.flatten(1) @ down_fp32.flatten(1)).reshape(merged_fp32.shape)
+
+        final_res_fro = float(torch.linalg.norm(residual - recon).item())
+        best_q = q
+        best_pair = (
+            down_t.to(dtype=torch.float32).cpu().contiguous(),
+            up_t.to(dtype=torch.float32).cpu().contiguous(),
+            rank,
+        )
+        del up_fp32, down_fp32, residual
+        if low_rank_approx is not None:
+            del low_rank_approx
+        low_rank_approx = recon
+
+    if low_rank_approx is not None:
+        del low_rank_approx
+
+    stats = {
+        "raw_residual_fro": raw_res_fro or 0.0,
+        "final_residual_fro": final_res_fro,
+        "rank": best_pair[2] if best_pair is not None else 0,
+        "skipped_full": skipped_full,
+    }
+    return best_q, best_pair, stats
+
+
 class LoRAMergeToModel(io.ComfyNode):
     """Merge multiple LoRAs into base model and save as full model."""
 
@@ -2915,7 +3232,12 @@ class LoRAMergeToModel(io.ComfyNode):
             node_id="LoRAMergeToModel",
             display_name="LoRA Merge To Model",
             category="ModelUtils/LoRA/Merge",
-            description="Merge 1-8 LoRAs into a base model and save the result. Saves to base model directory.",
+            description=(
+                "Merge 1-8 LoRAs into a base model while preserving each tensor's base dtype. "
+                "Supports round-to-nearest or unbiased stochastic rounding, plus optional one-shot or "
+                "alternating low-rank FP32 residual LoRA extraction for sub-ULP updates lost when rounding "
+                "to BF16/FP16. See docs/lora_merge_residual_folding.md for mode and metric details."
+            ),
             inputs=[
                 io.Combo.Input("base_model", options=folder_paths.get_filename_list("diffusion_models"),
                               tooltip="Base model the LoRAs were trained on"),
@@ -2970,6 +3292,65 @@ class LoRAMergeToModel(io.ComfyNode):
                 io.Boolean.Input("force_clear_cache", default=False, tooltip="Clear CUDA cache after each layer (slower but saves VRAM)"),
                 io.Boolean.Input("include_1d_diffs", default=False,
                                  tooltip="Apply 1D direct-diff tensors as FP32. Disabled preserves prior behavior."),
+                io.Combo.Input(
+                    "rounding_mode",
+                    options=list(_MERGE_ROUNDING_MODES),
+                    default="nearest",
+                    advanced=True,
+                    tooltip="Rounding mode when writing merged FP32 updates back to BF16/FP16 base weights. 'nearest' is standard round-to-nearest; 'stochastic' is unbiased and prevents tiny sub-ULP updates from systematically rounding to zero.",
+                ),
+                io.Int.Input(
+                    "rounding_seed",
+                    default=0,
+                    min=0,
+                    max=0x7FFFFFFF,
+                    advanced=True,
+                    tooltip="Deterministic seed used when rounding_mode is 'stochastic' so repeated merges produce identical weights.",
+                ),
+                io.Boolean.Input(
+                    "export_residual_lora",
+                    default=False,
+                    advanced=True,
+                    tooltip="Capture rounding error (W_target - round(W_target)) as a compact FP32 LoRA safetensors file under ComfyUI's loras directory. Ideal for small overparameterized diffusers LoRAs where sub-ULP updates keep low-rank structure. Note: stock LoraLoaderBypass casts FP32 adapter weights to BF16 on inject, yet separate factors retain relative precision via BF16's 8-bit exponent.",
+                ),
+                io.Combo.Input(
+                    "residual_rank_mode",
+                    options=list(_RESIDUAL_RANK_MODES),
+                    default="sv_fro",
+                    advanced=True,
+                    tooltip="SVD rank selection strategy for exported residuals. 'sv_fro' keeps residual_mode_param of Frobenius energy up to residual_max_rank; 'fixed' uses residual_max_rank; 'sv_knee' / 'sv_cumulative_knee' pick the singular-value elbow; 'sv_cumulative' keeps cumulative SV mass; 'threshold' keeps singular values above residual_mode_param.",
+                ),
+                io.Int.Input(
+                    "residual_max_rank",
+                    default=32,
+                    min=1,
+                    max=256,
+                    advanced=True,
+                    tooltip="Maximum rank cap for each exported residual LoRA layer.",
+                ),
+                io.Float.Input(
+                    "residual_mode_param",
+                    default=0.999,
+                    min=0.0,
+                    max=1.0,
+                    step=0.0001,
+                    advanced=True,
+                    tooltip="Target parameter for 'sv_fro', 'sv_cumulative', and 'threshold' rank modes. Ignored by 'fixed', 'sv_knee', and 'sv_cumulative_knee'.",
+                ),
+                io.Int.Input(
+                    "residual_iterations",
+                    default=3,
+                    min=1,
+                    max=8,
+                    advanced=True,
+                    tooltip="Number of alternating rounding + SVD passes per layer. 1 = one-shot residual SVD; 2-8 iteratively shift base weights across rounding boundaries to minimize combined error ||W_target - (Q + B @ A)||_F.",
+                ),
+                io.String.Input(
+                    "residual_output_filename",
+                    default="",
+                    advanced=True,
+                    tooltip="Residual LoRA filename without extension, written under ComfyUI's loras directory. Empty defaults to <output_filename>_residual.",
+                ),
                 io.Boolean.Input("include_mode", default=False,
                                  tooltip="Use Skip Patterns as an include-only filter. Only matching base tensors are processed and saved; an empty filter selects nothing. Guarded low-bit base tensors remain preserved."),
             ],
@@ -2985,7 +3366,11 @@ class LoRAMergeToModel(io.ComfyNode):
                 lora_1, weight_1, lora_2, weight_2, lora_3, weight_3, lora_4, weight_4,
                 lora_5, weight_5, lora_6, weight_6, lora_7, weight_7, lora_8, weight_8,
                 skip_patterns, output_filename, device, lazy_load, force_clear_cache,
-                include_1d_diffs, include_mode=False) -> io.NodeOutput:
+                include_1d_diffs, include_mode=False,
+                rounding_mode="nearest", rounding_seed=0,
+                export_residual_lora=False, residual_rank_mode="sv_fro",
+                residual_max_rank=32, residual_mode_param=0.999,
+                residual_iterations=3, residual_output_filename="") -> io.NodeOutput:
 
         # Build LoRA list based on count
         count = int(lora_count)
@@ -3014,6 +3399,14 @@ class LoRAMergeToModel(io.ComfyNode):
             include_1d_diffs=include_1d_diffs,
             return_report=True,
             include_mode=include_mode,
+            rounding_mode=rounding_mode,
+            rounding_seed=rounding_seed,
+            export_residual_lora=export_residual_lora,
+            residual_rank_mode=residual_rank_mode,
+            residual_max_rank=residual_max_rank,
+            residual_mode_param=residual_mode_param,
+            residual_iterations=residual_iterations,
+            residual_output_filename=residual_output_filename,
         )
         _, output_name = canonical_model_artifact_path("diffusion_models", output_filename)
         return io.NodeOutput(output_name, report)

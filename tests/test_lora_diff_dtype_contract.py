@@ -1204,3 +1204,145 @@ def test_merge_to_model_rejects_quantized_base_without_save_dtype(tmp_path, modu
         resize.merge_loras_to_model(
             [str(lora_path)], [1.0], str(base_path), "cpu", None, "quant_fail", verbose=False
         )
+
+
+def test_round_to_dtype_stochastic_is_deterministic_and_unbiased(modules):
+    resize, _ = modules
+    for target_dtype, tiny_delta in ((torch.bfloat16, 1e-4), (torch.float16, 1e-5)):
+        base = torch.ones((64, 64), dtype=torch.float32) + tiny_delta
+        nearest = resize._round_to_dtype(base, target_dtype, rounding_mode="nearest")
+        assert torch.all(nearest == 1.0)
+
+        s1 = resize._round_to_dtype(base, target_dtype, rounding_mode="stochastic", seed=42)
+        s2 = resize._round_to_dtype(base, target_dtype, rounding_mode="stochastic", seed=42)
+        assert s1.dtype == target_dtype
+        assert torch.equal(s1, s2)
+        mean_err = abs(s1.to(torch.float32).mean().item() - base.mean().item())
+        nearest_err = abs(nearest.to(torch.float32).mean().item() - base.mean().item())
+        assert mean_err < nearest_err
+
+
+def test_merge_to_model_exports_fp32_residual_lora_for_sub_ulp_updates(
+    monkeypatch, tmp_path, modules
+):
+    resize, _ = modules
+    _patch_output(monkeypatch, resize, tmp_path)
+    base_path = tmp_path / "res_base.safetensors"
+    lora_path = tmp_path / "res_lora.safetensors"
+
+    gen = torch.Generator().manual_seed(123)
+    base_w = torch.ones((32, 32), dtype=torch.bfloat16)
+    lora_a = torch.randn((4, 32), generator=gen, dtype=torch.float32) * 0.01
+    lora_b = torch.randn((32, 4), generator=gen, dtype=torch.float32) * 0.01
+    save_file({"model.diffusion_model.layer.weight": base_w}, str(base_path))
+    save_file({
+        "diffusion_model.layer.lora_down.weight": lora_a,
+        "diffusion_model.layer.lora_up.weight": lora_b,
+        "diffusion_model.layer.alpha": torch.tensor(4.0, dtype=torch.float32),
+    }, str(lora_path))
+
+    # Disabled by default: no residual file created
+    disabled_path, disabled_report = resize.merge_loras_to_model(
+        [str(lora_path)], [1.0], str(base_path), "cpu", None,
+        "res_disabled", verbose=False, return_report=True,
+    )
+    assert "Residual export: disabled" in disabled_report
+    assert not (tmp_path / "loras" / "res_disabled_residual.safetensors").exists()
+    assert Path(disabled_path).is_file()
+
+    merged_path, report = resize.merge_loras_to_model(
+        [str(lora_path)], [1.0], str(base_path), "cpu", None,
+        "res_enabled", verbose=False, return_report=True,
+        export_residual_lora=True,
+        residual_rank_mode="sv_fro",
+        residual_max_rank=8,
+        residual_mode_param=0.999,
+        residual_iterations=3,
+    )
+    res_path = tmp_path / "loras" / "res_enabled_residual.safetensors"
+    assert res_path.is_file()
+    assert "Residual LoRA saved:" in report
+    assert "Naive rounding loss ||R_before||_F / ||dW||_F:" in report
+    assert "Error remaining ||R_after||_F / ||R_before||_F:" in report
+
+    merged_w = load_file(merged_path)["model.diffusion_model.layer.weight"]
+    res_tensors = load_file(str(res_path))
+    assert merged_w.dtype == torch.bfloat16
+    down = res_tensors["model.diffusion_model.layer.lora_down.weight"]
+    up = res_tensors["model.diffusion_model.layer.lora_up.weight"]
+    alpha = res_tensors["model.diffusion_model.layer.alpha"]
+    assert down.dtype == torch.float32
+    assert up.dtype == torch.float32
+    assert alpha.dtype == torch.float32
+    assert down.shape[0] <= 8
+    assert float(alpha.item()) == float(down.shape[0])
+
+    target = base_w.to(torch.float32) + (lora_b @ lora_a)
+    naive_err = torch.linalg.norm(target - target.to(torch.bfloat16).to(torch.float32)).item()
+    folded_err = torch.linalg.norm(target - (merged_w.to(torch.float32) + (up @ down))).item()
+    assert folded_err < naive_err
+
+
+def test_fold_with_residual_alternating_and_all_rank_modes(modules):
+    resize, _ = modules
+    gen = torch.Generator().manual_seed(7)
+    base = torch.ones((24, 24), dtype=torch.bfloat16).to(torch.float32)
+    delta = (
+        torch.randn((24, 3), generator=gen, dtype=torch.float32)
+        @ torch.randn((3, 24), generator=gen, dtype=torch.float32)
+        * 0.0008
+    )
+    target = base + delta
+
+    _, _, stats_1 = resize._fold_with_residual(
+        target, torch.bfloat16, "cpu", "nearest", 0, "sv_fro", 6, 0.999, 1
+    )
+    _, _, stats_3 = resize._fold_with_residual(
+        target, torch.bfloat16, "cpu", "nearest", 0, "sv_fro", 6, 0.999, 3
+    )
+    assert stats_3["final_residual_fro"] <= stats_1["final_residual_fro"] + 1e-7
+
+    for mode in ("sv_fro", "fixed", "sv_knee", "sv_cumulative_knee", "sv_cumulative", "threshold"):
+        param = 1e-5 if mode == "threshold" else 0.95
+        q, pair, _ = resize._fold_with_residual(
+            target, torch.bfloat16, "cpu", "nearest", 0, mode, 6, param, 2
+        )
+        assert q.dtype == torch.bfloat16
+        if pair is not None:
+            down, up, rank = pair
+            assert down.dtype == torch.float32
+            assert up.dtype == torch.float32
+            assert 1 <= rank <= 6
+
+    exact = torch.ones((8, 8), dtype=torch.bfloat16).to(torch.float32)
+    q_exact, pair_exact, stats_exact = resize._fold_with_residual(
+        exact, torch.bfloat16, "cpu", "nearest", 0, "sv_fro", 4, 0.999, 3
+    )
+    assert q_exact.dtype == torch.bfloat16
+    assert pair_exact is None
+    assert stats_exact["final_residual_fro"] == 0.0
+
+
+def test_round_to_dtype_fp16_overflow_is_symmetric_and_conv_residual_shape(modules):
+    resize, _ = modules
+    overflow = torch.tensor([70000.0, -70000.0, float("nan")], dtype=torch.float32)
+    stoch = resize._round_to_dtype(overflow, torch.float16, rounding_mode="stochastic", seed=1)
+    assert torch.isposinf(stoch[0])
+    assert torch.isneginf(stoch[1])
+    assert torch.isnan(stoch[2])
+
+    gen = torch.Generator().manual_seed(9)
+    conv_target = (
+        torch.ones((12, 8, 3, 3), dtype=torch.bfloat16).to(torch.float32)
+        + torch.randn((12, 8, 3, 3), generator=gen, dtype=torch.float32) * 0.0005
+    )
+    q_conv, pair_conv, _ = resize._fold_with_residual(
+        conv_target, torch.bfloat16, "cpu", "nearest", 0, "fixed", 4, 0.99, 2
+    )
+    assert q_conv.shape == conv_target.shape
+    assert pair_conv is not None
+    down, up, rank = pair_conv
+    assert down.shape == (rank, 8, 3, 3)
+    assert up.shape == (12, rank, 1, 1)
+    assert down.dtype == torch.float32
+    assert up.dtype == torch.float32
