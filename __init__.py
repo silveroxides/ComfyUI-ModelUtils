@@ -77,6 +77,7 @@ from .nodes.dtype_conversion import DiffusionModelDtypeConversion
 from .nodes.format_conversion import (
     DiffusionModelFormatConvert,
     TransformersToTextEncoderConvert,
+    VAEFormatConvert,
 )
 from .nodes.shard_download_fuse import (
     DiffusersShardDownloadAndFuse,
@@ -151,6 +152,7 @@ class ModelUtilsExtension(ComfyExtension):
             # Format Conversion & Shard Fusing
             DiffusionModelFormatConvert,
             TransformersToTextEncoderConvert,
+            VAEFormatConvert,
             DiffusersShardDownloadAndFuse,
             TransformersShardDownloadAndFuse,
             GGUFToSafetensorsConvert,

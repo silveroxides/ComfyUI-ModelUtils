@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 
+import torch
 from comfy.utils import ProgressBar
 from comfy_api.latest import io
 from huggingface_hub import HfApi, hf_hub_download
@@ -151,7 +152,9 @@ def _discover_transformers_files(
         for p in api.list_repo_files(repo_id=repo_id, revision=rev, token=auth_token)
     ]
 
+    tokenizer_names = {"tokenizer.json", "tekken.json", "tokenizer.model"}
     selected: list[str] = []
+    found_tokenizers: set[str] = set()
     for path in repo_files:
         if prefix:
             if not path.startswith(prefix):
@@ -161,8 +164,27 @@ def _discover_transformers_files(
             remainder = path
         if "/" in remainder:
             continue
-        if _is_relevant_shard_artifact(remainder):
+        low_rem = remainder.lower()
+        if _is_relevant_shard_artifact(remainder) or low_rem in tokenizer_names:
             selected.append(path)
+            if low_rem in tokenizer_names:
+                found_tokenizers.add(low_rem)
+
+    if prefix and len(found_tokenizers) < len(tokenizer_names):
+        for fallback_prefix in ("tokenizer/", ""):
+            for path in repo_files:
+                if fallback_prefix:
+                    if not path.startswith(fallback_prefix):
+                        continue
+                    remainder = path[len(fallback_prefix) :]
+                else:
+                    remainder = path
+                if "/" in remainder:
+                    continue
+                low_rem = remainder.lower()
+                if low_rem in tokenizer_names and low_rem not in found_tokenizers:
+                    selected.append(path)
+                    found_tokenizers.add(low_rem)
 
     selected.sort()
     if not any(p.lower().endswith(".safetensors") for p in selected):
@@ -333,6 +355,7 @@ def _fuse_safetensors_shards(
     *,
     keep_shards: bool,
     source_metadata: dict | None = None,
+    embedded_tokenizers: dict[str, str] | None = None,
 ) -> dict:
     """Fuse safetensors shards byte-exact via UEL streaming into a single safetensors file.
 
@@ -385,6 +408,7 @@ def _fuse_safetensors_shards(
                             seen_keys.add(key)
 
             pbar = ProgressBar(max(len(write_plan), 1))
+            embedded_keys: list[str] = []
             with atomic_uel_writer(output_path, metadata=merged_metadata) as writer:
                 for key, handler in write_plan:
                     write_preserved_tensor(
@@ -396,6 +420,17 @@ def _fuse_safetensors_shards(
                     )
                     tensor_count += 1
                     pbar.update(1)
+                for tensor_key, tok_path in (embedded_tokenizers or {}).items():
+                    if tensor_key in seen_keys or not os.path.isfile(tok_path):
+                        continue
+                    with open(tok_path, "rb") as tf:
+                        raw_bytes = tf.read()
+                    tok_tensor = torch.frombuffer(
+                        bytearray(raw_bytes), dtype=torch.uint8
+                    )
+                    writer.write(tensor_key, tok_tensor.cpu().contiguous())
+                    tensor_count += 1
+                    embedded_keys.append(tensor_key)
     finally:
         cleanup_after_operation()
 
@@ -416,6 +451,7 @@ def _fuse_safetensors_shards(
         "kept_shards": keep_shards,
         "removed_shards": removed_shards,
         "metadata_keys": sorted(merged_metadata.keys()),
+        "embedded_tokenizers": embedded_keys,
     }
 
 
@@ -454,6 +490,34 @@ def _execute_shard_download_and_fuse(
         shard_dir = staging_dir
         source_label = f"{repo} ({revision.strip() or 'main'})"
 
+    embedded_tokenizers: dict[str, str] = {}
+    if category == "transformers":
+        clean_sub = subfolder.strip().replace("\\", "/").strip("/")
+        search_dirs: list[str] = []
+        if clean_sub:
+            search_dirs.append(os.path.join(shard_dir, clean_sub))
+        search_dirs.append(os.path.join(shard_dir, "tokenizer"))
+        search_dirs.append(shard_dir)
+        tokenizer_specs = (
+            ("tokenizer.json", "tokenizer_json"),
+            ("tekken.json", "tekken_model"),
+            ("tokenizer.model", "spiece_model"),
+        )
+        for search_dir in search_dirs:
+            if not os.path.isdir(search_dir):
+                continue
+            try:
+                entries = {
+                    entry.lower(): os.path.join(search_dir, entry)
+                    for entry in os.listdir(search_dir)
+                    if os.path.isfile(os.path.join(search_dir, entry))
+                }
+            except OSError:
+                continue
+            for fname, tensor_key in tokenizer_specs:
+                if tensor_key not in embedded_tokenizers and fname in entries:
+                    embedded_tokenizers[tensor_key] = entries[fname]
+
     summary = _fuse_safetensors_shards(
         shard_dir,
         output_path,
@@ -464,15 +528,22 @@ def _execute_shard_download_and_fuse(
         }
         if repo
         else {"modelutils_source_category": category},
+        embedded_tokenizers=embedded_tokenizers,
     )
 
     if staging_dir and not keep_shards and os.path.isdir(staging_dir):
         shutil.rmtree(staging_dir, ignore_errors=True)
 
+    embedded_keys = summary.get("embedded_tokenizers", [])
+    tokenizer_note = (
+        f" Embedded tokenizer(s): {', '.join(embedded_keys)}."
+        if embedded_keys
+        else ""
+    )
     status_report = (
         f"Fused {summary['shard_count']} shard(s) ({summary['tensor_count']} tensors) "
         f"from {source_label} into {rel_output_name} "
-        f"(kept_shards={keep_shards})."
+        f"(kept_shards={keep_shards}).{tokenizer_note}"
     )
     return output_path, status_report
 

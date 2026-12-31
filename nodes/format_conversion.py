@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+import os
 import re
 
 import torch
@@ -23,26 +24,61 @@ from .quantization_guard import inspect_low_bit_input, write_preserved_tensor
 from .uel_io import atomic_uel_writer, stream_work_units
 
 
-DIFFUSION_FORMAT_OPTIONS = [
-    "auto",
-    "diffusers_unet",
-    "diffusers_mmdit",
-    "prefix_normalize",
-]
-
-TEXT_ENCODER_FORMAT_OPTIONS = [
-    "auto",
-    "hf_llm_text_encoder",
-    "hf_t5_umt5",
-    "hf_clip",
-    "hf_openclip_v2",
-]
-
 _DIFFUSION_PREFIXES = (
     "model.diffusion_model.",
     "transformer.",
     "unet.",
 )
+
+_NATIVE_DIFFUSION_MARKERS = (
+    "double_blocks.",
+    "single_blocks.",
+    "blocks.",
+    "joint_blocks.",
+    "input_blocks.",
+    "single_stream_layers.",
+    "single_stream_blocks.",
+    "net.",
+)
+
+_WAN_ANIMATE_BLOCK_RE = re.compile(r"^blocks\.(\d+)\.block\.(.+)$")
+
+_VAE_DOWN_RESNET_RE = re.compile(r"^encoder\.down_blocks\.(\d+)\.resnets\.(\d+)\.(.+)$")
+_VAE_DOWN_DS_RE = re.compile(r"^encoder\.down_blocks\.(\d+)\.downsamplers\.0\.(.+)$")
+_VAE_DOWN_FLAT_RE = re.compile(r"^encoder\.down_blocks\.(\d+)\.(.+)$")
+_VAE_UP_RESNET_RE = re.compile(r"^decoder\.up_blocks\.(\d+)\.resnets\.(\d+)\.(.+)$")
+_VAE_UP_US_RE = re.compile(r"^decoder\.up_blocks\.(\d+)\.upsamplers\.0\.(.+)$")
+_VAE_UP_FLAT_RE = re.compile(r"^decoder\.up_blocks\.(\d+)\.(.+)$")
+_VAE_MID_RESNET_RE = re.compile(r"^(encoder|decoder)\.mid_block\.resnets\.(\d+)\.(.+)$")
+_VAE_MID_ATTN_RE = re.compile(r"^(encoder|decoder)\.mid_block\.attentions\.0\.(.+)$")
+
+_WAN3D_RESNET_SUBKEY_MAP = (
+    ("norm1.", "residual.0."),
+    ("conv1.", "residual.2."),
+    ("norm2.", "residual.3."),
+    ("conv2.", "residual.6."),
+    ("conv_shortcut.", "shortcut."),
+)
+
+_COMPANION_TOKENIZER_SPECS: tuple[tuple[str, str], ...] = (
+    ("tokenizer.json", "tokenizer_json"),
+    ("tekken.json", "tekken_model"),
+    ("tokenizer.model", "spiece_model"),
+)
+
+_FORMAT_COMPANION_TOKENIZERS: dict[str, tuple[tuple[str, str], ...]] = {
+    "hf_gemma4_text_encoder": (("tokenizer.json", "tokenizer_json"),),
+    "hf_gemma3_vlm_text_encoder": (("tokenizer.model", "spiece_model"),),
+    "hf_mistral3_text_encoder": (("tekken.json", "tekken_model"),),
+    "hf_t5_umt5": (("tokenizer.model", "spiece_model"),),
+    "hf_rootless_llm_text_encoder": (("tokenizer.model", "spiece_model"),),
+    "hf_llm_text_encoder": _COMPANION_TOKENIZER_SPECS,
+}
+
+_REQUIRED_EMBEDDED_TOKENIZERS: dict[str, tuple[str, str]] = {
+    "hf_gemma4_text_encoder": ("tokenizer.json", "tokenizer_json"),
+    "hf_mistral3_text_encoder": ("tekken.json", "tekken_model"),
+}
 
 _VISION_PREFIXES = (
     "visual.",
@@ -157,12 +193,17 @@ def detect_diffusion_format(keys: Sequence[str]) -> str:
     if has_unet_blocks and has_unet_io:
         return "diffusers_unet"
 
+    if any(k.startswith("blocks.0.block.") for k in stripped):
+        return "wan_animate_2_unwrap"
+
     if any(k.startswith(_DIFFUSION_PREFIXES) for k in keys):
         return "prefix_normalize"
 
+    if any(k.startswith(_NATIVE_DIFFUSION_MARKERS) for k in keys):
+        return "diffusion_passthrough"
+
     raise ValueError(
-        "Could not auto-detect diffusion model format from header keys. "
-        "Select source_format explicitly (diffusers_unet, diffusers_mmdit, or prefix_normalize)."
+        "Could not auto-detect diffusion model format from header keys."
     )
 
 
@@ -186,14 +227,56 @@ def detect_text_encoder_format(keys: Sequence[str]) -> str:
             return "hf_openclip_v2"
         return "hf_clip"
 
+    if any(k.startswith(("visual_tokenizer.vit.", "llm.")) for k in keys):
+        return "hf_ovis_2_5_text_encoder"
+
+    has_gemma4_multimodal = any(
+        k.startswith(
+            (
+                "model.audio_tower.",
+                "model.vision_tower.",
+                "model.vision_embedder.",
+                "model.embed_audio.",
+                "model.embed_vision.",
+            )
+        )
+        for k in keys
+    )
+    if has_gemma4_multimodal:
+        return "hf_gemma4_text_encoder"
+
+    has_model_lm = any(k.startswith("model.language_model.") for k in keys)
+    has_model_visual = any(k.startswith("model.visual.") for k in keys)
+    if has_model_visual and has_model_lm:
+        return "hf_qwen3vl_text_encoder"
+    if has_model_lm:
+        return "hf_gemma4_text_encoder"
+    if has_model_visual:
+        return "hf_qwen3vl_text_encoder"
+
+    has_lm_prefix = any(k.startswith("language_model.") for k in keys)
+    has_vision_tower = any(k.startswith("vision_tower.") for k in keys)
+    has_pixtral_vision = any(
+        k.startswith("vision_tower.transformer.") for k in keys
+    )
+    if has_lm_prefix and has_vision_tower and not has_pixtral_vision:
+        return "hf_gemma3_vlm_text_encoder"
+
+    if any(k.startswith("language_model.model.") for k in keys):
+        return "hf_mistral3_text_encoder"
+
+    if any(k.startswith("layers.0.") for k in keys) and not any(
+        k.startswith(("model.", "language_model.", "encoder.", "decoder."))
+        for k in keys
+    ):
+        return "hf_rootless_llm_text_encoder"
+
     has_llm_markers = any(
         k.startswith(
             (
                 "model.layers.",
-                "language_model.model.layers.",
-                "layers.",
                 "model.embed_tokens.",
-                "language_model.model.embed_tokens.",
+                "model.norm.",
                 "lm_head.",
                 *_VISION_PREFIXES,
             )
@@ -204,9 +287,59 @@ def detect_text_encoder_format(keys: Sequence[str]) -> str:
         return "hf_llm_text_encoder"
 
     raise ValueError(
-        "Could not auto-detect text encoder format from header keys. "
-        "Select source_format explicitly (hf_llm_text_encoder, hf_t5_umt5, hf_clip, or hf_openclip_v2)."
+        "Could not auto-detect text encoder format from header keys."
     )
+
+
+def detect_vae_format(keys: Sequence[str]) -> str:
+    """Infer VAE checkpoint format strictly using safetensors header keys."""
+    stripped = [_strip_known_prefix(k, ("vae.",)) for k in keys]
+    has_diffusers_blocks = any(
+        k.startswith(("encoder.down_blocks.", "decoder.up_blocks."))
+        for k in stripped
+    )
+    if has_diffusers_blocks:
+        if any(
+            ("time_conv" in k or "feat_cache" in k or ".resample." in k)
+            for k in stripped
+        ):
+            return "vae_diffusers_wan3d_to_comfy"
+        return "vae_diffusers_2d_to_ldm"
+
+    if any(k.startswith("decoder.transformer_blocks.") for k in stripped):
+        return "vae_prefix_remap"
+
+    if any(
+        k.startswith(
+            (
+                "encoder.down.",
+                "decoder.up.",
+                "encoder.downsamples.",
+                "decoder.upsamples.",
+            )
+        )
+        for k in stripped
+    ):
+        return "vae_passthrough"
+
+    raise ValueError("Could not auto-detect VAE format from header keys.")
+
+
+def _plan_passthrough(keys: Sequence[str]) -> tuple[list[ConversionOp], int]:
+    return [PassthroughRename(src_key=k, dst_key=k) for k in keys], 0
+
+
+def _plan_wan_animate_2_unwrap(keys: Sequence[str]) -> tuple[list[ConversionOp], int]:
+    ops: list[ConversionOp] = []
+    for key in keys:
+        sk = _strip_known_prefix(key, _DIFFUSION_PREFIXES)
+        m = _WAN_ANIMATE_BLOCK_RE.match(sk)
+        if m:
+            dst_key = f"blocks.{m.group(1)}.{m.group(2)}"
+        else:
+            dst_key = sk
+        ops.append(PassthroughRename(src_key=key, dst_key=dst_key))
+    return ops, 0
 
 
 def _plan_prefix_normalize(keys: Sequence[str]) -> tuple[list[ConversionOp], int]:
@@ -531,6 +664,215 @@ def _plan_diffusers_mmdit(keys: Sequence[str]) -> tuple[list[ConversionOp], int]
     return ops, 0
 
 
+_GEMMA4_PREFIX_MAP: tuple[tuple[str, str], ...] = (
+    ("model.language_model.", "model."),
+    ("model.audio_tower.", "audio_model."),
+    ("model.vision_tower.", "vision_model."),
+    ("model.vision_embedder.", "vision_model."),
+    ("model.embed_audio.", "audio_projector."),
+    ("model.embed_vision.", "multi_modal_projector."),
+)
+
+_GEMMA4_VISION_PREFIXES: tuple[str, ...] = (
+    "model.vision_tower.",
+    "model.vision_embedder.",
+    "model.embed_vision.",
+)
+
+
+def _plan_hf_gemma4_text_encoder(
+    keys: Sequence[str],
+    *,
+    keep_vision_weights: bool = True,
+    keep_lm_head: bool = True,
+) -> tuple[list[ConversionOp], int]:
+    """Map official Hugging Face Gemma 4 multimodal prefixes to ComfyUI layout."""
+    ops: list[ConversionOp] = []
+    dropped = 0
+    for key in keys:
+        if not keep_vision_weights and key.startswith(_GEMMA4_VISION_PREFIXES):
+            dropped += 1
+            continue
+        if not keep_lm_head and key in ("lm_head.weight", "lm_head.bias"):
+            dropped += 1
+            continue
+
+        dst_key = key
+        for src_prefix, dst_prefix in _GEMMA4_PREFIX_MAP:
+            if key.startswith(src_prefix):
+                dst_key = dst_prefix + key[len(src_prefix) :]
+                break
+        ops.append(PassthroughRename(src_key=key, dst_key=dst_key))
+    return ops, dropped
+
+
+def _find_companion_tokenizer_file(input_path: str, filename: str) -> str | None:
+    """Locate a companion tokenizer file next to a fused or sharded checkpoint."""
+    stem_candidate = f"{os.path.splitext(input_path)[0]}.{filename}"
+    if os.path.isfile(stem_candidate):
+        return stem_candidate
+    dir_candidate = os.path.join(os.path.dirname(input_path), filename)
+    if os.path.isfile(dir_candidate):
+        return dir_candidate
+    return None
+
+
+def _plan_hf_ovis_2_5_text_encoder(
+    keys: Sequence[str],
+    *,
+    keep_vision_weights: bool = True,
+    keep_lm_head: bool = True,
+) -> tuple[list[ConversionOp], int]:
+    """Strip Ovis 2.5 visual_tokenizer.vit. and llm. prefixes to root."""
+    ops: list[ConversionOp] = []
+    dropped = 0
+    for key in keys:
+        if not keep_vision_weights and key.startswith("visual_tokenizer."):
+            dropped += 1
+            continue
+        if not keep_lm_head and key in (
+            "lm_head.weight",
+            "lm_head.bias",
+            "llm.lm_head.weight",
+            "llm.lm_head.bias",
+        ):
+            dropped += 1
+            continue
+
+        if key.startswith("visual_tokenizer.vit."):
+            dst_key = key[len("visual_tokenizer.vit.") :]
+        elif key.startswith("llm."):
+            dst_key = key[len("llm.") :]
+        else:
+            dst_key = key
+        ops.append(PassthroughRename(src_key=key, dst_key=dst_key))
+    return ops, dropped
+
+
+def _plan_hf_gemma3_vlm_text_encoder(
+    keys: Sequence[str],
+    *,
+    keep_vision_weights: bool = True,
+    keep_lm_head: bool = True,
+) -> tuple[list[ConversionOp], int]:
+    """Strip Gemma 3 VLM language_model. and vision_tower. prefixes to root."""
+    ops: list[ConversionOp] = []
+    dropped = 0
+    for key in keys:
+        if not keep_vision_weights and key.startswith(
+            ("vision_tower.", "multi_modal_projector.")
+        ):
+            dropped += 1
+            continue
+        if not keep_lm_head and key in (
+            "lm_head.weight",
+            "lm_head.bias",
+            "language_model.lm_head.weight",
+            "language_model.lm_head.bias",
+        ):
+            dropped += 1
+            continue
+
+        if key.startswith("language_model."):
+            dst_key = key[len("language_model.") :]
+        elif key.startswith("vision_tower."):
+            dst_key = key[len("vision_tower.") :]
+        else:
+            dst_key = key
+        ops.append(PassthroughRename(src_key=key, dst_key=dst_key))
+    return ops, dropped
+
+
+def _plan_hf_mistral3_text_encoder(
+    keys: Sequence[str],
+    *,
+    keep_vision_weights: bool = True,
+    keep_lm_head: bool = True,
+) -> tuple[list[ConversionOp], int]:
+    """Strip Mistral 3 language_model. prefix while preserving vision/projector keys."""
+    ops: list[ConversionOp] = []
+    dropped = 0
+    for key in keys:
+        if not keep_vision_weights and key.startswith(
+            ("vision_tower.", "multi_modal_projector.")
+        ):
+            dropped += 1
+            continue
+        if not keep_lm_head and key in (
+            "lm_head.weight",
+            "lm_head.bias",
+            "language_model.lm_head.weight",
+            "language_model.lm_head.bias",
+        ):
+            dropped += 1
+            continue
+
+        if key.startswith("language_model."):
+            dst_key = key[len("language_model.") :]
+        else:
+            dst_key = key
+        ops.append(PassthroughRename(src_key=key, dst_key=dst_key))
+    return ops, dropped
+
+
+def _plan_hf_qwen3vl_text_encoder(
+    keys: Sequence[str],
+    *,
+    keep_vision_weights: bool = True,
+    keep_lm_head: bool = True,
+) -> tuple[list[ConversionOp], int]:
+    """Map Qwen3-VL model.language_model. -> model. and model.visual. -> visual."""
+    ops: list[ConversionOp] = []
+    dropped = 0
+    for key in keys:
+        if not keep_vision_weights and key.startswith(("model.visual.", "visual.")):
+            dropped += 1
+            continue
+        if not keep_lm_head and key in ("lm_head.weight", "lm_head.bias"):
+            dropped += 1
+            continue
+
+        if key.startswith("model.language_model."):
+            dst_key = "model." + key[len("model.language_model.") :]
+        elif key.startswith("model.visual."):
+            dst_key = "visual." + key[len("model.visual.") :]
+        else:
+            dst_key = key
+        ops.append(PassthroughRename(src_key=key, dst_key=dst_key))
+    return ops, dropped
+
+
+def _plan_hf_rootless_llm_text_encoder(
+    keys: Sequence[str],
+    *,
+    keep_vision_weights: bool = True,
+    keep_lm_head: bool = True,
+) -> tuple[list[ConversionOp], int]:
+    """Prefix rootless LLM tensors (layers.0.*, embed_tokens.*, norm.*) with model."""
+    ops: list[ConversionOp] = []
+    dropped = 0
+    for key in keys:
+        if not keep_vision_weights and key.startswith(_VISION_PREFIXES):
+            dropped += 1
+            continue
+        if not keep_lm_head and key in ("lm_head.weight", "lm_head.bias"):
+            dropped += 1
+            continue
+
+        if key in (
+            "lm_head.weight",
+            "lm_head.bias",
+            "spiece_model",
+            "tokenizer_json",
+            "tekken_model",
+        ) or key.startswith("model."):
+            dst_key = key
+        else:
+            dst_key = "model." + key
+        ops.append(PassthroughRename(src_key=key, dst_key=dst_key))
+    return ops, dropped
+
+
 def _plan_hf_llm_text_encoder(
     keys: Sequence[str],
     *,
@@ -561,6 +903,340 @@ def _plan_hf_llm_text_encoder(
 
         ops.append(PassthroughRename(src_key=key, dst_key=dst_key))
     return ops, dropped
+
+
+def _map_vae_resnet_subkey(subkey: str) -> str:
+    if subkey.startswith("conv_shortcut."):
+        return "nin_shortcut." + subkey[len("conv_shortcut.") :]
+    return subkey
+
+
+def _map_wan3d_resnet_subkey(subkey: str) -> str:
+    for src_prefix, dst_prefix in _WAN3D_RESNET_SUBKEY_MAP:
+        if subkey.startswith(src_prefix):
+            return dst_prefix + subkey[len(src_prefix) :]
+    return subkey
+
+
+def _plan_vae_diffusers_2d_to_ldm(
+    keys: Sequence[str],
+) -> tuple[list[ConversionOp], int]:
+    """Convert Diffusers 2D AutoencoderKL weights to ComfyUI LDM VAE layout."""
+    stripped_pairs = [(k, _strip_known_prefix(k, ("vae.",))) for k in keys]
+
+    up_indices: set[int] = set()
+    for _, sk in stripped_pairs:
+        m = _VAE_UP_RESNET_RE.match(sk) or _VAE_UP_US_RE.match(sk)
+        if m:
+            up_indices.add(int(m.group(1)))
+    max_up_idx = max(up_indices) if up_indices else 0
+
+    attn_proj_map = {
+        "to_q": "q",
+        "to_k": "k",
+        "to_v": "v",
+        "to_out.0": "proj_out",
+        "query": "q",
+        "key": "k",
+        "value": "v",
+        "proj_attn": "proj_out",
+    }
+
+    ops: list[ConversionOp] = []
+    for src_key, sk in stripped_pairs:
+        if sk.startswith("encoder.conv_norm_out."):
+            ops.append(
+                PassthroughRename(
+                    src_key=src_key,
+                    dst_key="encoder.norm_out." + sk[len("encoder.conv_norm_out.") :],
+                )
+            )
+            continue
+        if sk.startswith("decoder.conv_norm_out."):
+            ops.append(
+                PassthroughRename(
+                    src_key=src_key,
+                    dst_key="decoder.norm_out." + sk[len("decoder.conv_norm_out.") :],
+                )
+            )
+            continue
+
+        m = _VAE_DOWN_RESNET_RE.match(sk)
+        if m:
+            b, r, rest = int(m.group(1)), int(m.group(2)), m.group(3)
+            ops.append(
+                PassthroughRename(
+                    src_key=src_key,
+                    dst_key=f"encoder.down.{b}.block.{r}.{_map_vae_resnet_subkey(rest)}",
+                )
+            )
+            continue
+
+        m = _VAE_DOWN_DS_RE.match(sk)
+        if m:
+            b, rest = int(m.group(1)), m.group(2)
+            ops.append(
+                PassthroughRename(
+                    src_key=src_key,
+                    dst_key=f"encoder.down.{b}.downsample.{rest}",
+                )
+            )
+            continue
+
+        m = _VAE_UP_RESNET_RE.match(sk)
+        if m:
+            b, r, rest = int(m.group(1)), int(m.group(2)), m.group(3)
+            ldm_b = max_up_idx - b
+            ops.append(
+                PassthroughRename(
+                    src_key=src_key,
+                    dst_key=f"decoder.up.{ldm_b}.block.{r}.{_map_vae_resnet_subkey(rest)}",
+                )
+            )
+            continue
+
+        m = _VAE_UP_US_RE.match(sk)
+        if m:
+            b, rest = int(m.group(1)), m.group(2)
+            ldm_b = max_up_idx - b
+            ops.append(
+                PassthroughRename(
+                    src_key=src_key,
+                    dst_key=f"decoder.up.{ldm_b}.upsample.{rest}",
+                )
+            )
+            continue
+
+        m = _VAE_MID_RESNET_RE.match(sk)
+        if m:
+            side, r, rest = m.group(1), int(m.group(2)), m.group(3)
+            block_name = "block_1" if r == 0 else "block_2"
+            ops.append(
+                PassthroughRename(
+                    src_key=src_key,
+                    dst_key=f"{side}.mid.{block_name}.{_map_vae_resnet_subkey(rest)}",
+                )
+            )
+            continue
+
+        m = _VAE_MID_ATTN_RE.match(sk)
+        if m:
+            side, rest = m.group(1), m.group(2)
+            if rest.startswith("group_norm."):
+                ops.append(
+                    PassthroughRename(
+                        src_key=src_key,
+                        dst_key=f"{side}.mid.attn_1.norm.{rest[len('group_norm.'):]}",
+                    )
+                )
+                continue
+            matched_proj = False
+            for src_proj, dst_proj in attn_proj_map.items():
+                prefix = f"{src_proj}."
+                if rest.startswith(prefix):
+                    suffix = rest[len(prefix) :]
+                    dst_key = f"{side}.mid.attn_1.{dst_proj}.{suffix}"
+                    if suffix == "weight":
+                        ops.append(
+                            TensorTransform(
+                                src_keys=(src_key,),
+                                dst_key=dst_key,
+                                transform_fn=lambda t, k=src_key: _reshape_for_sd_conv2d(
+                                    t[k]
+                                ),
+                            )
+                        )
+                    else:
+                        ops.append(PassthroughRename(src_key=src_key, dst_key=dst_key))
+                    matched_proj = True
+                    break
+            if matched_proj:
+                continue
+
+        ops.append(PassthroughRename(src_key=src_key, dst_key=sk))
+
+    return ops, 0
+
+
+def _plan_vae_diffusers_wan3d_to_comfy(
+    keys: Sequence[str],
+) -> tuple[list[ConversionOp], int]:
+    """Convert Diffusers 3D AutoencoderKLWan weights to ComfyUI Wan 3D VAE layout."""
+    stripped_pairs = [(k, _strip_known_prefix(k, ("vae.",))) for k in keys]
+
+    nested_down_resnets: dict[int, set[int]] = {}
+    nested_down_ds: set[int] = set()
+    nested_up_resnets: dict[int, set[int]] = {}
+    nested_up_us: set[int] = set()
+    for _, sk in stripped_pairs:
+        m = _VAE_DOWN_RESNET_RE.match(sk)
+        if m:
+            nested_down_resnets.setdefault(int(m.group(1)), set()).add(int(m.group(2)))
+            continue
+        m = _VAE_DOWN_DS_RE.match(sk)
+        if m:
+            nested_down_ds.add(int(m.group(1)))
+            continue
+        m = _VAE_UP_RESNET_RE.match(sk)
+        if m:
+            nested_up_resnets.setdefault(int(m.group(1)), set()).add(int(m.group(2)))
+            continue
+        m = _VAE_UP_US_RE.match(sk)
+        if m:
+            nested_up_us.add(int(m.group(1)))
+
+    down_offsets: dict[int, int] = {}
+    cursor = 0
+    for b in sorted(nested_down_resnets.keys() | nested_down_ds):
+        down_offsets[b] = cursor
+        cursor += len(nested_down_resnets.get(b, ()))
+        if b in nested_down_ds:
+            cursor += 1
+
+    up_offsets: dict[int, int] = {}
+    cursor = 0
+    for b in sorted(nested_up_resnets.keys() | nested_up_us):
+        up_offsets[b] = cursor
+        cursor += len(nested_up_resnets.get(b, ()))
+        if b in nested_up_us:
+            cursor += 1
+
+    top_prefix_map = (
+        ("quant_conv.", "conv1."),
+        ("post_quant_conv.", "conv2."),
+        ("encoder.conv_in.", "encoder.conv1."),
+        ("encoder.norm_out.", "encoder.head.0."),
+        ("encoder.conv_out.", "encoder.head.2."),
+        ("decoder.conv_in.", "decoder.conv1."),
+        ("decoder.norm_out.", "decoder.head.0."),
+        ("decoder.conv_out.", "decoder.head.2."),
+    )
+
+    ops: list[ConversionOp] = []
+    for src_key, sk in stripped_pairs:
+        mapped_top = False
+        for src_pre, dst_pre in top_prefix_map:
+            if sk.startswith(src_pre):
+                ops.append(
+                    PassthroughRename(
+                        src_key=src_key,
+                        dst_key=dst_pre + sk[len(src_pre) :],
+                    )
+                )
+                mapped_top = True
+                break
+        if mapped_top:
+            continue
+
+        m = _VAE_MID_RESNET_RE.match(sk)
+        if m:
+            side, r, rest = m.group(1), int(m.group(2)), m.group(3)
+            mid_slot = 0 if r == 0 else 2
+            ops.append(
+                PassthroughRename(
+                    src_key=src_key,
+                    dst_key=f"{side}.middle.{mid_slot}.{_map_wan3d_resnet_subkey(rest)}",
+                )
+            )
+            continue
+
+        m = _VAE_MID_ATTN_RE.match(sk)
+        if m:
+            side, rest = m.group(1), m.group(2)
+            ops.append(
+                PassthroughRename(
+                    src_key=src_key,
+                    dst_key=f"{side}.middle.1.{rest}",
+                )
+            )
+            continue
+
+        m = _VAE_DOWN_RESNET_RE.match(sk)
+        if m:
+            b, r, rest = int(m.group(1)), int(m.group(2)), m.group(3)
+            idx = down_offsets[b] + r
+            ops.append(
+                PassthroughRename(
+                    src_key=src_key,
+                    dst_key=f"encoder.downsamples.{idx}.{_map_wan3d_resnet_subkey(rest)}",
+                )
+            )
+            continue
+
+        m = _VAE_DOWN_DS_RE.match(sk)
+        if m:
+            b, rest = int(m.group(1)), m.group(2)
+            idx = down_offsets[b] + len(nested_down_resnets.get(b, ()))
+            ops.append(
+                PassthroughRename(
+                    src_key=src_key,
+                    dst_key=f"encoder.downsamples.{idx}.{rest}",
+                )
+            )
+            continue
+
+        m = _VAE_DOWN_FLAT_RE.match(sk)
+        if m:
+            idx, rest = int(m.group(1)), m.group(2)
+            ops.append(
+                PassthroughRename(
+                    src_key=src_key,
+                    dst_key=f"encoder.downsamples.{idx}.{_map_wan3d_resnet_subkey(rest)}",
+                )
+            )
+            continue
+
+        m = _VAE_UP_RESNET_RE.match(sk)
+        if m:
+            b, r, rest = int(m.group(1)), int(m.group(2)), m.group(3)
+            idx = up_offsets[b] + r
+            ops.append(
+                PassthroughRename(
+                    src_key=src_key,
+                    dst_key=f"decoder.upsamples.{idx}.{_map_wan3d_resnet_subkey(rest)}",
+                )
+            )
+            continue
+
+        m = _VAE_UP_US_RE.match(sk)
+        if m:
+            b, rest = int(m.group(1)), m.group(2)
+            idx = up_offsets[b] + len(nested_up_resnets.get(b, ()))
+            ops.append(
+                PassthroughRename(
+                    src_key=src_key,
+                    dst_key=f"decoder.upsamples.{idx}.{rest}",
+                )
+            )
+            continue
+
+        m = _VAE_UP_FLAT_RE.match(sk)
+        if m:
+            idx, rest = int(m.group(1)), m.group(2)
+            ops.append(
+                PassthroughRename(
+                    src_key=src_key,
+                    dst_key=f"decoder.upsamples.{idx}.{_map_wan3d_resnet_subkey(rest)}",
+                )
+            )
+            continue
+
+        ops.append(PassthroughRename(src_key=src_key, dst_key=sk))
+
+    return ops, 0
+
+
+def _plan_vae_prefix_remap(keys: Sequence[str]) -> tuple[list[ConversionOp], int]:
+    """Remap decoder.transformer_blocks. -> decoder.blocks. for MiniMax-H3 SOL VAE."""
+    ops: list[ConversionOp] = []
+    for key in keys:
+        sk = _strip_known_prefix(key, ("vae.",))
+        if sk.startswith("decoder.transformer_blocks."):
+            dst_key = "decoder.blocks." + sk[len("decoder.transformer_blocks.") :]
+        else:
+            dst_key = sk
+        ops.append(PassthroughRename(src_key=key, dst_key=dst_key))
+    return ops, 0
 
 
 def _plan_hf_t5_umt5(keys: Sequence[str]) -> tuple[list[ConversionOp], int]:
@@ -730,7 +1406,23 @@ def _execute_streaming_conversion(
                     )
 
             metadata = dict(handler.metadata() or {})
+            dst_keys = {op.dst_key for op in ops}
+            required_tok = _REQUIRED_EMBEDDED_TOKENIZERS.get(detected_format)
+            if required_tok is not None:
+                req_filename, req_tensor_key = required_tok
+                if req_tensor_key not in dst_keys and _find_companion_tokenizer_file(
+                    input_path, req_filename
+                ) is None:
+                    raise FileNotFoundError(
+                        f"[{operation_name}] {detected_format} requires embedded '{req_tensor_key}' "
+                        f"for ComfyUI to load the tokenizer, but it is not embedded in {model_label} "
+                        f"and no '{req_filename}' was found next to the file. "
+                        f"Fuse the repo with TransformersShardDownloadAndFuse (which embeds '{req_tensor_key}' "
+                        f"directly inside the safetensors) or place '{req_filename}' next to the input file."
+                    )
+
             pbar = ProgressBar(max(len(ops), 1))
+            tokenizer_notes: list[str] = []
 
             with atomic_uel_writer(output_path, metadata=metadata) as writer:
                 for op in passthrough_ops:
@@ -760,16 +1452,48 @@ def _execute_streaming_conversion(
                         writer.write(dst_key, result.cpu().contiguous())
                         del result, src_tensors
                         pbar.update(1)
+
+                tokenizer_specs = _FORMAT_COMPANION_TOKENIZERS.get(
+                    detected_format, ()
+                )
+                if tokenizer_specs:
+                    dst_keys = {op.dst_key for op in ops}
+                    for filename, tensor_key in tokenizer_specs:
+                        if tensor_key in dst_keys:
+                            tokenizer_notes.append(
+                                f"{tensor_key}: already present in checkpoint"
+                            )
+                            continue
+                        tokenizer_path = _find_companion_tokenizer_file(
+                            input_path, filename
+                        )
+                        if tokenizer_path is not None:
+                            with open(tokenizer_path, "rb") as tf:
+                                raw_bytes = tf.read()
+                            tokenizer_tensor = torch.frombuffer(
+                                bytearray(raw_bytes), dtype=torch.uint8
+                            )
+                            writer.write(tensor_key, tokenizer_tensor)
+                            tokenizer_notes.append(
+                                f"{tensor_key}: embedded from {tokenizer_path} ({len(raw_bytes)} bytes)"
+                            )
+                        elif detected_format == "hf_gemma4_text_encoder":
+                            tokenizer_notes.append(
+                                f"{tensor_key}: not found (no companion {filename} next to input)"
+                            )
     finally:
         cleanup_after_operation()
 
-    return (
+    report = (
         f"Format: {detected_format}\n"
         f"Saved: {output_path}\n"
         f"Passthrough tensors: {len(passthrough_ops)}\n"
         f"Transformed tensors: {len(transform_ops)}\n"
         f"Dropped tensors: {dropped_count}"
     )
+    if tokenizer_notes:
+        report += "\nTokenizer: " + "; ".join(tokenizer_notes)
+    return report
 
 
 class DiffusionModelFormatConvert(io.ComfyNode):
@@ -804,15 +1528,6 @@ class DiffusionModelFormatConvert(io.ComfyNode):
                         "models/diffusion_models."
                     ),
                 ),
-                io.Combo.Input(
-                    "source_format",
-                    options=DIFFUSION_FORMAT_OPTIONS,
-                    default="auto",
-                    tooltip=(
-                        "Source layout to convert from. Leave on auto to inspect header keys "
-                        "and pick diffusers_unet, diffusers_mmdit, or prefix_normalize automatically."
-                    ),
-                ),
             ],
             outputs=[
                 io.AnyType.Output(
@@ -831,7 +1546,6 @@ class DiffusionModelFormatConvert(io.ComfyNode):
         cls,
         model_name: str,
         output_filename: str,
-        source_format: str = "auto",
     ) -> io.NodeOutput:
         input_path = resolve_dual_folder_model(
             model_name, "diffusion_models", "diffusers"
@@ -843,17 +1557,19 @@ class DiffusionModelFormatConvert(io.ComfyNode):
         with MemoryEfficientSafeOpen(input_path, low_memory=True) as handler:
             keys = list(handler.keys())
 
-        resolved_format = (
-            detect_diffusion_format(keys) if source_format == "auto" else source_format
-        )
+        resolved_format = detect_diffusion_format(keys)
         if resolved_format == "diffusers_unet":
             ops, dropped = _plan_diffusers_unet(keys)
         elif resolved_format == "diffusers_mmdit":
             ops, dropped = _plan_diffusers_mmdit(keys)
+        elif resolved_format == "wan_animate_2_unwrap":
+            ops, dropped = _plan_wan_animate_2_unwrap(keys)
         elif resolved_format == "prefix_normalize":
             ops, dropped = _plan_prefix_normalize(keys)
+        elif resolved_format == "diffusion_passthrough":
+            ops, dropped = _plan_passthrough(keys)
         else:
-            raise ValueError(f"Unsupported diffusion source_format: {resolved_format}")
+            raise ValueError(f"Unsupported diffusion format: {resolved_format}")
 
         report = _execute_streaming_conversion(
             input_path=input_path,
@@ -899,31 +1615,24 @@ class TransformersToTextEncoderConvert(io.ComfyNode):
                         "models/text_encoders."
                     ),
                 ),
-                io.Combo.Input(
-                    "source_format",
-                    options=TEXT_ENCODER_FORMAT_OPTIONS,
-                    default="auto",
-                    tooltip=(
-                        "Source layout to convert from. Leave on auto to detect LLM, T5/UMT5, "
-                        "CLIP, or OpenCLIP v2 layouts from header keys."
-                    ),
-                ),
                 io.Boolean.Input(
                     "keep_vision_weights",
-                    default=False,
+                    default=True,
                     advanced=True,
                     tooltip=(
-                        "Keep vision tower and multimodal projector weights when converting "
-                        "multimodal language models. Disabled by default to save space."
+                        "Keep vision and multimodal projector weights when converting "
+                        "vision-language models. Enabled by default so image-aware models "
+                        "keep working; turn off to save space if you only need text conditioning."
                     ),
                 ),
                 io.Boolean.Input(
                     "keep_lm_head",
-                    default=False,
+                    default=True,
                     advanced=True,
                     tooltip=(
-                        "Keep the language-model output head weights when converting LLM text "
-                        "encoders. Disabled by default because ComfyUI text encoders do not need it."
+                        "Keep the language-model output head weights when converting LLM "
+                        "text encoders. Enabled by default so text generation and thinking "
+                        "features keep working; turn off to save space for conditioning-only use."
                     ),
                 ),
             ],
@@ -944,9 +1653,8 @@ class TransformersToTextEncoderConvert(io.ComfyNode):
         cls,
         model_name: str,
         output_filename: str,
-        source_format: str = "auto",
-        keep_vision_weights: bool = False,
-        keep_lm_head: bool = False,
+        keep_vision_weights: bool = True,
+        keep_lm_head: bool = True,
     ) -> io.NodeOutput:
         input_path = resolve_dual_folder_model(
             model_name, "transformers", "text_encoders"
@@ -958,12 +1666,44 @@ class TransformersToTextEncoderConvert(io.ComfyNode):
         with MemoryEfficientSafeOpen(input_path, low_memory=True) as handler:
             keys = list(handler.keys())
 
-        resolved_format = (
-            detect_text_encoder_format(keys)
-            if source_format == "auto"
-            else source_format
-        )
-        if resolved_format == "hf_llm_text_encoder":
+        resolved_format = detect_text_encoder_format(keys)
+        if resolved_format == "hf_gemma4_text_encoder":
+            ops, dropped = _plan_hf_gemma4_text_encoder(
+                keys,
+                keep_vision_weights=keep_vision_weights,
+                keep_lm_head=keep_lm_head,
+            )
+        elif resolved_format == "hf_ovis_2_5_text_encoder":
+            ops, dropped = _plan_hf_ovis_2_5_text_encoder(
+                keys,
+                keep_vision_weights=keep_vision_weights,
+                keep_lm_head=keep_lm_head,
+            )
+        elif resolved_format == "hf_gemma3_vlm_text_encoder":
+            ops, dropped = _plan_hf_gemma3_vlm_text_encoder(
+                keys,
+                keep_vision_weights=keep_vision_weights,
+                keep_lm_head=keep_lm_head,
+            )
+        elif resolved_format == "hf_mistral3_text_encoder":
+            ops, dropped = _plan_hf_mistral3_text_encoder(
+                keys,
+                keep_vision_weights=keep_vision_weights,
+                keep_lm_head=keep_lm_head,
+            )
+        elif resolved_format == "hf_qwen3vl_text_encoder":
+            ops, dropped = _plan_hf_qwen3vl_text_encoder(
+                keys,
+                keep_vision_weights=keep_vision_weights,
+                keep_lm_head=keep_lm_head,
+            )
+        elif resolved_format == "hf_rootless_llm_text_encoder":
+            ops, dropped = _plan_hf_rootless_llm_text_encoder(
+                keys,
+                keep_vision_weights=keep_vision_weights,
+                keep_lm_head=keep_lm_head,
+            )
+        elif resolved_format == "hf_llm_text_encoder":
             ops, dropped = _plan_hf_llm_text_encoder(
                 keys,
                 keep_vision_weights=keep_vision_weights,
@@ -977,7 +1717,7 @@ class TransformersToTextEncoderConvert(io.ComfyNode):
             ops, dropped = _plan_hf_openclip_v2(keys)
         else:
             raise ValueError(
-                f"Unsupported text encoder source_format: {resolved_format}"
+                f"Unsupported text encoder format: {resolved_format}"
             )
 
         report = _execute_streaming_conversion(
@@ -985,6 +1725,87 @@ class TransformersToTextEncoderConvert(io.ComfyNode):
             output_path=output_path,
             model_label=model_name,
             operation_name="TransformersToTextEncoderConvert",
+            detected_format=resolved_format,
+            ops=ops,
+            dropped_count=dropped,
+        )
+        return io.NodeOutput(output_path, report)
+
+
+class VAEFormatConvert(io.ComfyNode):
+    """Convert a Diffusers or prefixed VAE checkpoint into standalone ComfyUI VAE format."""
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="VAEFormatConvert",
+            display_name="VAE Format Convert",
+            category="ModelUtils/Conversion",
+            description=(
+                "Convert a VAE from Diffusers 2D or 3D layout or prefixed checkpoint keys "
+                "into a standalone ComfyUI VAE file saved in models/vae."
+            ),
+            is_output_node=True,
+            inputs=[
+                io.Combo.Input(
+                    "model_name",
+                    options=list_dual_folder_models("vae", "diffusers"),
+                    tooltip=(
+                        "Source safetensors VAE from models/vae or models/diffusers. "
+                        "Entries from models/diffusers are prefixed with diffusers/."
+                    ),
+                ),
+                io.String.Input(
+                    "output_filename",
+                    default="converted_vae",
+                    multiline=False,
+                    tooltip=(
+                        "Output filename (with or without .safetensors) saved inside "
+                        "models/vae."
+                    ),
+                ),
+            ],
+            outputs=[
+                io.AnyType.Output(
+                    display_name="output_path",
+                    tooltip="Full path to the converted VAE file in models/vae.",
+                ),
+                io.String.Output(
+                    display_name="conversion_report",
+                    tooltip="Summary showing detected format, saved path, and tensor counts.",
+                ),
+            ],
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        model_name: str,
+        output_filename: str,
+    ) -> io.NodeOutput:
+        input_path = resolve_dual_folder_model(model_name, "vae", "diffusers")
+        output_path, _ = canonical_model_artifact_path("vae", output_filename)
+
+        with MemoryEfficientSafeOpen(input_path, low_memory=True) as handler:
+            keys = list(handler.keys())
+
+        resolved_format = detect_vae_format(keys)
+        if resolved_format == "vae_diffusers_2d_to_ldm":
+            ops, dropped = _plan_vae_diffusers_2d_to_ldm(keys)
+        elif resolved_format == "vae_diffusers_wan3d_to_comfy":
+            ops, dropped = _plan_vae_diffusers_wan3d_to_comfy(keys)
+        elif resolved_format == "vae_prefix_remap":
+            ops, dropped = _plan_vae_prefix_remap(keys)
+        elif resolved_format == "vae_passthrough":
+            ops, dropped = _plan_passthrough(keys)
+        else:
+            raise ValueError(f"Unsupported VAE format: {resolved_format}")
+
+        report = _execute_streaming_conversion(
+            input_path=input_path,
+            output_path=output_path,
+            model_label=model_name,
+            operation_name="VAEFormatConvert",
             detected_format=resolved_format,
             ops=ops,
             dropped_count=dropped,
