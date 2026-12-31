@@ -1,4 +1,5 @@
 import os
+import re
 import uuid
 from collections import deque
 from contextlib import contextmanager
@@ -61,6 +62,37 @@ class AsyncTensorCursor:
         self.pending.clear()
 
 
+_COMFY_WORKFLOW_RE = re.compile(
+    r'^\s*\{\s*"id"\s*:\s*"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"\s*,\s*"revision"\s*:\s*\d+'
+)
+_COMFY_PROMPT_RE = re.compile(
+    r'^\s*\{\s*"\d+"\s*:\s*\{\s*"inputs"\s*:\s*\{'
+)
+
+
+def _is_comfy_embedded_metadata(key: str, value) -> bool:
+    """Return True only when a metadata entry matches ComfyUI's workflow or prompt JSON header."""
+    if not isinstance(value, str):
+        return False
+    lowered = str(key).lower()
+    if lowered == "workflow":
+        return _COMFY_WORKFLOW_RE.match(value) is not None
+    if lowered == "prompt":
+        return _COMFY_PROMPT_RE.match(value) is not None
+    return False
+
+
+def prune_workflow_metadata(metadata: dict | None) -> dict:
+    """Return a shallow copy of metadata with ComfyUI workflow/prompt JSON entries removed."""
+    if not metadata:
+        return {}
+    return {
+        key: value
+        for key, value in metadata.items()
+        if not _is_comfy_embedded_metadata(key, value)
+    }
+
+
 @contextmanager
 def atomic_uel_writer(output_path: str, metadata: dict | None = None):
     """Write incrementally and expose the destination only after finalization."""
@@ -69,10 +101,11 @@ def atomic_uel_writer(output_path: str, metadata: dict | None = None):
     os.makedirs(directory, exist_ok=True)
     basename = os.path.basename(output_path)
     temporary = os.path.join(directory, f".{basename}.{uuid.uuid4().hex}.tmp")
+    sanitized_metadata = prune_workflow_metadata(metadata)
     try:
         with IncrementalSafetensorsWriter(
             temporary,
-            metadata=metadata or {},
+            metadata=sanitized_metadata,
             max_workers=1,
         ) as writer:
             yield writer

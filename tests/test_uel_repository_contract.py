@@ -112,3 +112,49 @@ def test_atomic_writer_preserves_destination_on_failure(tmp_path):
 
     assert output.read_bytes() == original
     assert list(tmp_path.glob(".output.safetensors.*.tmp")) == []
+
+
+def test_atomic_writer_prunes_workflow_and_prompt_metadata(tmp_path):
+    from safetensors import safe_open
+
+    uel = _load_uel_io()
+    output = tmp_path / "pruned.safetensors"
+    source_meta = {
+        "workflow": '{"id": "aaaaaaaa-9999-1111-5555-ffffffffffff", "revision": 0, "nodes": []}',
+        "prompt": '{"1234": {"inputs": {"seed": 1}, "class_type": "KSampler"}}',
+        "Workflow": '{"id": "01234567-89ab-cdef-0123-456789abcdef", "revision": 12}',
+        "PROMPT": '{"1": {"inputs": {}}}',
+        "format": "pt",
+        "ss_base_model_version": "sdxl",
+    }
+    with uel.atomic_uel_writer(str(output), metadata=source_meta) as writer:
+        writer.write("weight", torch.tensor([1.0]))
+
+    assert "workflow" in source_meta
+    assert "prompt" in source_meta
+    with safe_open(str(output), framework="pt", device="cpu") as handle:
+        saved_meta = handle.metadata() or {}
+    assert "workflow" not in saved_meta
+    assert "prompt" not in saved_meta
+    assert "Workflow" not in saved_meta
+    assert "PROMPT" not in saved_meta
+    assert saved_meta["format"] == "pt"
+    assert saved_meta["ss_base_model_version"] == "sdxl"
+
+
+def test_atomic_writer_preserves_non_comfy_workflow_and_prompt_values(tmp_path):
+    from safetensors import safe_open
+
+    uel = _load_uel_io()
+    output = tmp_path / "preserved.safetensors"
+    source_meta = {
+        "workflow": "custom-pipeline-v1",
+        "prompt": "default trigger phrase",
+    }
+    with uel.atomic_uel_writer(str(output), metadata=source_meta) as writer:
+        writer.write("weight", torch.tensor([1.0]))
+
+    with safe_open(str(output), framework="pt", device="cpu") as handle:
+        saved_meta = handle.metadata() or {}
+    assert saved_meta["workflow"] == "custom-pipeline-v1"
+    assert saved_meta["prompt"] == "default trigger phrase"
