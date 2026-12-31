@@ -405,7 +405,7 @@ def fold_minimax_h3_diffusion_model(
                             writer.write_batch([(key, folded_w)])
                             del folded_w
                         else:
-                            writer.write_batch([(key, tensor.to(torch.float16).contiguous())])
+                            writer.write_batch([(key, tensor.to(torch.float32).contiguous())])
                         counts["folded"] += 1
                     else:  # adaln_pair: (w_key, b_key)
                         w_key, b_key = unit_keys
@@ -420,9 +420,9 @@ def fold_minimax_h3_diffusion_model(
                         if mean_device is not None:
                             folded_b = (
                                 w_f32 @ mean_device + b_tensor.to(device, torch.float32)
-                            ).to(torch.float16).cpu().contiguous()
+                            ).to(torch.float32).cpu().contiguous()
                         else:
-                            folded_b = b_tensor.to(torch.float16).contiguous()
+                            folded_b = b_tensor.to(torch.float32).contiguous()
                         writer.write_batch([(w_key, folded_w), (b_key, folded_b)])
                         del w_f32, folded_w, folded_b
                         counts["folded"] += 2
@@ -789,7 +789,7 @@ def unfold_minimax_h3_diffusion_model(
                         if mean_device is not None:
                             b_unfolded = (
                                 b_folded_t.to(device, torch.float32) - bw_f32 @ mean_device
-                            ).to(base_w.dtype).cpu().contiguous()
+                            ).to(b_folded_t.dtype).cpu().contiguous()
                         else:
                             b_unfolded = b_folded_t.contiguous()
                         out_items.append((b_key, b_unfolded))

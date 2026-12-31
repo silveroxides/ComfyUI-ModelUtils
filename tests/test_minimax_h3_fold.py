@@ -57,10 +57,10 @@ def test_fold_h3_diffusion_model_exact_basis(folder_module, tmp_path):
     assert converted["adaln_t_table"].shape == (1025, 8)
     assert converted["adaln_t_table"].dtype == torch.float32
 
-    # Folded AdaLN weight and bias
+    # Folded AdaLN weight is fp16 while bias and adaln_t_table remain fp32
     assert converted["blocks.0.adaln_proj.linear.weight"].shape == (128, 8)
     assert converted["blocks.0.adaln_proj.linear.weight"].dtype == torch.float16
-    assert converted["blocks.0.adaln_proj.linear.bias"].dtype == torch.float16
+    assert converted["blocks.0.adaln_proj.linear.bias"].dtype == torch.float32
 
     # time_embedder should be dropped
     assert "time_embedder.proj_in.weight" not in converted
@@ -357,3 +357,36 @@ def test_fold_centered_pca_matches_full_curve_and_unfolds_cleanly(folder_module,
     )
     y_unf = curve @ unf_sd["blocks.0.adaln_proj.linear.weight"].T + unf_sd["blocks.0.adaln_proj.linear.bias"]
     assert (y_unf - y_true).norm() / y_true.norm() < 2e-3
+
+
+def test_fold_and_unfold_preserve_bias_dtype_when_weight_is_fp16(folder_module, tmp_path):
+    source = tmp_path / "base_mixed_dtype.safetensors"
+    folded = tmp_path / "folded_mixed_dtype.safetensors"
+    unfolded = tmp_path / "unfolded_mixed_dtype.safetensors"
+
+    base = _make_h3_checkpoint()
+    base["blocks.0.adaln_proj.linear.weight"] = base["blocks.0.adaln_proj.linear.weight"].to(torch.float16)
+    base["blocks.0.adaln_proj.linear.bias"] = base["blocks.0.adaln_proj.linear.bias"].to(torch.float32)
+    base["blocks.1.adaln_proj.linear.weight"] = base["blocks.1.adaln_proj.linear.weight"].to(torch.float32)
+    base["blocks.1.adaln_proj.linear.bias"] = base["blocks.1.adaln_proj.linear.bias"].to(torch.float16)
+    base["blocks.0.attn.qkv_proj.weight"] = base["blocks.0.attn.qkv_proj.weight"].to(torch.bfloat16)
+    save_file(base, str(source))
+
+    folder_module.fold_minimax_h3_diffusion_model(
+        str(source), str(folded), process_device="cpu", centered=True
+    )
+    folded_sd = load_file(str(folded))
+    assert folded_sd["adaln_t_table"].dtype == torch.float32
+    assert folded_sd["blocks.0.adaln_proj.linear.weight"].dtype == torch.float16
+    assert folded_sd["blocks.0.adaln_proj.linear.bias"].dtype == torch.float32
+    assert folded_sd["blocks.1.adaln_proj.linear.weight"].dtype == torch.float16
+    assert folded_sd["blocks.1.adaln_proj.linear.bias"].dtype == torch.float32
+    assert folded_sd["blocks.0.attn.qkv_proj.weight"].dtype == torch.bfloat16
+
+    folder_module.unfold_minimax_h3_diffusion_model(
+        str(folded), str(source), str(unfolded), process_device="cpu"
+    )
+    unfolded_sd = load_file(str(unfolded))
+    assert unfolded_sd["blocks.0.adaln_proj.linear.weight"].dtype == torch.float16
+    assert unfolded_sd["blocks.0.adaln_proj.linear.bias"].dtype == torch.float32
+    assert unfolded_sd["blocks.0.attn.qkv_proj.weight"].dtype == torch.bfloat16
