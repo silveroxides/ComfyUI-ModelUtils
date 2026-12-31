@@ -74,6 +74,14 @@ from .nodes.lora_rename import AnimaLoraRename
 from .nodes.minimax_h3_lora_convert import MiniMaxH3DiffusersLoRAConvert
 from .nodes.minimax_h3_fold import MiniMaxH3FoldAdaLN, MiniMaxH3UnfoldAdaLN
 from .nodes.dtype_conversion import DiffusionModelDtypeConversion
+from .nodes.format_conversion import (
+    DiffusionModelFormatConvert,
+    TransformersToTextEncoderConvert,
+)
+from .nodes.shard_download_fuse import (
+    DiffusersShardDownloadAndFuse,
+    TransformersShardDownloadAndFuse,
+)
 from .nodes.layer_parameters import LayerParameterConfiguration
 from .nodes.lora_model_analysis import LoRAOnModelAnalysis
 
@@ -139,6 +147,11 @@ class ModelUtilsExtension(ComfyExtension):
             DiffusionModelDtypeConversion,
             MiniMaxH3FoldAdaLN,
             MiniMaxH3UnfoldAdaLN,
+            # Format Conversion & Shard Fusing
+            DiffusionModelFormatConvert,
+            TransformersToTextEncoderConvert,
+            DiffusersShardDownloadAndFuse,
+            TransformersShardDownloadAndFuse,
             # Downloaders (available in manual git/source installations)
             *DOWNLOADER_NODES,
             # Info Loaders
