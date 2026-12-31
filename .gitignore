@@ -178,10 +178,12 @@ cython_debug/
 
 # local untracked directories
 tools_local/
+local/
 references_local/
 plans_local/
 old_files_local/
 audit_local/
+audit/
 old_sessions/
 
 # local untracked files
