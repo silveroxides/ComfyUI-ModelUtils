@@ -82,6 +82,7 @@ from .nodes.shard_download_fuse import (
     DiffusersShardDownloadAndFuse,
     TransformersShardDownloadAndFuse,
 )
+from .nodes.gguf_convert import GGUFToSafetensorsConvert
 from .nodes.layer_parameters import LayerParameterConfiguration
 from .nodes.lora_model_analysis import LoRAOnModelAnalysis
 
@@ -152,6 +153,7 @@ class ModelUtilsExtension(ComfyExtension):
             TransformersToTextEncoderConvert,
             DiffusersShardDownloadAndFuse,
             TransformersShardDownloadAndFuse,
+            GGUFToSafetensorsConvert,
             # Downloaders (available in manual git/source installations)
             *DOWNLOADER_NODES,
             # Info Loaders
