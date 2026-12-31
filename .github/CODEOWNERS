@@ -1,0 +1,7 @@
+# Changes to these files always require repository owner review.
+# pyproject.toml controls the version and triggers Comfy Registry publishing.
+/pyproject.toml @silveroxides
+/.github/ @silveroxides
+/AGENTS.md @silveroxides
+/docs/IMPLEMENTATION_INVARIANTS.md @silveroxides
+/LICENSE @silveroxides

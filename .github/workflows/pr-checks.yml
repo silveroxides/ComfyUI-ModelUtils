@@ -1,0 +1,89 @@
+name: PR Checks
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    # This job name is the required status check in the branch ruleset.
+    name: PR Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ruff
+        run: python -m pip install --disable-pip-version-check ruff
+
+      - name: Python syntax and invalid constructs
+        run: |
+          ruff check --select E9,F63,F7 --no-cache .
+          python -m compileall -q -x "(\.git|reference|references_local|local|plans|audit)" .
+
+      - name: Comfy Registry and UEL static scanner rules
+        run: |
+          set -euo pipefail
+          failed=0
+
+          eval_hits=$(git ls-files '*.py' | xargs -r grep -nE '\.eval\(' || true)
+          if [ -n "$eval_hits" ]; then
+            echo "Found forbidden .eval( calls (use .train(False) instead):"
+            echo "$eval_hits"
+            failed=1
+          fi
+
+          runtime_files=$(git ls-files '__init__.py' 'nodes/*.py')
+          if [ -n "$runtime_files" ]; then
+            shell_hits=$(echo "$runtime_files" | xargs -r grep -nE '\b(subprocess|os\.system|os\.popen)\b' || true)
+            if [ -n "$shell_hits" ]; then
+              echo "Found forbidden shell/subprocess usage in runtime modules:"
+              echo "$shell_hits"
+              failed=1
+            fi
+          fi
+
+          node_files=$(git ls-files 'nodes/*.py')
+          if [ -n "$node_files" ]; then
+            st_hits=$(echo "$node_files" | xargs -r grep -nE 'from safetensors|import safetensors|\.get_tensor\(' || true)
+            if [ -n "$st_hits" ]; then
+              echo "Found forbidden direct safetensors I/O or .get_tensor( in nodes/ (use unifiedefficientloader):"
+              echo "$st_hits"
+              failed=1
+            fi
+          fi
+
+          if [ "$failed" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Validate pyproject.toml and test_groups.toml
+        run: |
+          python -c "
+          import pathlib, tomllib
+          tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))
+          groups = tomllib.loads(pathlib.Path('tests/test_groups.toml').read_text(encoding='utf-8'))
+          missing = []
+          for name, cfg in groups.get('groups', {}).items():
+              for rel in cfg.get('tests', []):
+                  if not pathlib.Path(rel).exists():
+                      missing.append(f'{name}: {rel}')
+          if missing:
+              raise SystemExit('Missing test paths in tests/test_groups.toml:\n' + '\n'.join(missing))
+          print(f'Validated pyproject.toml and {len(groups.get(\"groups\", {}))} groups in tests/test_groups.toml')
+          "
